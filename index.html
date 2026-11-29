@@ -19,25 +19,40 @@
 .loss-detail h4{margin:0 0 8px}
 .loss-detail p{margin:7px 0}
 .loss-detail canvas{height:148px}
-.loss-detail textarea{display:block;box-sizing:border-box;width:100%;min-height:72px;padding:8px;border:1px solid #526078;border-radius:6px;background:#101722;color:inherit;font:inherit;resize:vertical}
+.loss-detail textarea,.plan-panel textarea,.loss-detail select{display:block;box-sizing:border-box;width:100%;padding:8px;border:1px solid #526078;border-radius:6px;background:#101722;color:inherit;font:inherit}
+.loss-detail textarea,.plan-panel textarea{min-height:62px;resize:vertical}
+.plan-panel,.saved-panel{margin:12px 0}
+.plan-panel h3,.saved-panel h3{margin:0 0 8px}
+.plan-fields,.review-compare{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.loss-detail label,.plan-panel label{display:block;margin:10px 0 5px}
+.review-compare>div{padding:10px;background:#101722;border-radius:6px;overflow-wrap:anywhere}
+.review-compare h5{font-size:1rem;margin:0 0 6px}
+.review-compare ol{padding-left:20px;margin:8px 0}
+.review-compare li{margin:6px 0;white-space:pre-wrap}
+.next-rule{padding:8px 10px;margin:8px 0;border-left:3px solid #efb72d;overflow-wrap:anywhere;white-space:pre-wrap}
+.saved-list{display:grid;gap:8px;max-height:270px;overflow:auto}
+.saved-list button{text-align:left}
+@media(max-width:560px){.plan-fields,.review-compare{grid-template-columns:1fr}}
 </style><h2>코스피200 선물 모의투자</h2><div id="app"></div><script>
 const I=1e8,N=81,F=.00003,K='kospi-game-v1',CHALLENGE_DAYS=3;let s=null,archive=[];const $=id=>document.getElementById(id),g=()=>Math.sqrt(-2*Math.log(Math.max(Math.random(),1e-9)))*Math.cos(2*Math.PI*Math.random()),won=v=>Math.round(v).toLocaleString('ko-KR')+'원',pct=v=>(v>=0?'+':'')+v.toFixed(2)+'%';
-let lossReviews = [], visibleLoss = null;
+let lossReviews = [], savedGames = [], visibleLoss = null;
+const planLimit = 400;
 function gen(p,n){let a=[],d=0;for(let i=0;i<n;i++){if(i%13===0)d=g()*.00035;let o=p,c=Math.max(1,o*(1+d+g()*.0013));a.push({o,c,h:Math.max(o,c)*(1+Math.random()*.0006),l:Math.min(o,c)*(1-Math.random()*.0006)});p=c}return a}
 function fresh(mode, duration) {
   const prior = gen(400, 40);
   const open = prior.at(-1).c;
-  s = {
+  const game = {
     mode, duration, day: 1, k: 0, cash: I, pos: 0, entry: 0, size: 0, allocation: 0,
     prior, open, bars: gen(open, N), start: I, results: [], logs: [], bench: I,
     fees: 0, peak: I, mdd: 0, done: false, ruined: false, wins: 0, trades: 0, entryFee: 0,
-    reviewId: Date.now().toString(36) + '-' + Math.random().toString(36).slice(2), entryBar: null
+    reviewId: Date.now().toString(36) + '-' + Math.random().toString(36).slice(2), entryBar: null,
+    planDraft: {reason: '', exit: ''}, positionActions: []
   };
-  render();
+  switchGame(game);
 }
-function save(game = s, scores = archive, reviews = lossReviews) {
+function save(game = s, scores = archive, reviews = lossReviews, saved = savedGames) {
   try {
-    localStorage.setItem(K, JSON.stringify({s: game, archive: scores, lossReviews: reviews}));
+    localStorage.setItem(K, JSON.stringify({s: game, archive: scores, lossReviews: reviews, savedGames: saved}));
     return true;
   } catch {
     return false;
@@ -64,13 +79,15 @@ function canTrade(direction, share) {
 function close(action, share = 1) {
   if (!s.pos) return;
   const entryFee = s.entryFee * share;
-  const fee = s.size * share * price() / s.entry * F;
+  const amount = s.size * share * price() / s.entry;
+  const fee = amount * F;
   const realized = pnl() * share - fee;
   s.cash += realized;
   s.fees += fee;
   s.trades++;
   const net = realized - entryFee;
   if (net > 0) s.wins++;
+  (s.positionActions ??= []).push({type: 'close', when: time(), action, price: price(), amount, share});
   rememberLoss(action, net, entryFee + fee);
   log(action, realized);
   s.allocation = usedAllocation() * (1 - share);
@@ -80,6 +97,7 @@ function close(action, share = 1) {
     s.pos = 0;
     s.entry = 0;
     s.entryBar = null;
+    s.positionActions = [];
   }
   risk();
 }
@@ -92,6 +110,8 @@ function trade(direction, share = 1) {
     render();
     return;
   }
+  const plan = takeEntryPlan();
+  if (!plan) return;
   if (s.pos === -direction) close('반대매매 청산');
   const size = orderSize(share);
   if (size > 0) {
@@ -106,7 +126,10 @@ function trade(direction, share = 1) {
     s.pos = direction;
     s.cash -= fee;
     s.fees += fee;
-    log(share === .5 ? '1/2 ' + action : action, -fee);
+    const order = share === .5 ? '1/2 ' + action : action;
+    (s.positionActions ??= []).push({type: 'entry', when: time(), action: order, price: fillPrice, amount: size, share, plan});
+    s.planDraft = {reason: '', exit: ''};
+    log(order, -fee);
     risk();
   }
   render();
@@ -178,6 +201,76 @@ const tradeActions = new Set([
 const openingSides = new Map([['매수', 1], ['1/2 매수', 1], ['매도', -1], ['1/2 매도', -1]]);
 const partialCloses = new Set(['1/2 매수 청산', '1/2 매도 청산']);
 const timeText = /^\d{2}:\d{2}$/;
+const judgments = new Map([['', '선택'], ['kept', '계획을 지킴'], ['changed', '계획에서 벗어남'], ['unrecorded', '당시 계획 기록 없음']]);
+
+function textHtml(value) {
+  return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+}
+
+function isPlan(plan) {
+  return plan && [plan.reason, plan.exit].every(value => typeof value === 'string' && value.length <= planLimit);
+}
+
+function takeEntryPlan() {
+  const reason = s.planDraft?.reason.trim();
+  const exit = s.planDraft?.exit.trim();
+  if (reason && exit) return {reason, exit};
+  const status = $('trade-plan-status');
+  if (status) status.textContent = '진입 근거와 청산 계획을 적은 뒤 주문해 주세요.';
+  $(reason ? 'plan-exit' : 'plan-reason')?.focus?.();
+  return null;
+}
+
+function renderPlanEntry() {
+  return `<div class="tile plan-panel">
+    <h3>진입 전 매매 계획</h3>
+    <p id="latest-rule" class="next-rule" hidden></p>
+    <div class="plan-fields">
+      <div><label for="plan-reason">진입 근거</label><textarea id="plan-reason" maxlength="${planLimit}" placeholder="지금 주문하는 이유와 예상 흐름"></textarea></div>
+      <div><label for="plan-exit">청산 계획</label><textarea id="plan-exit" maxlength="${planLimit}" placeholder="예상이 맞을 때와 빗나갈 때 각각 어떻게 나올지"></textarea></div>
+    </div>
+    <small id="trade-plan-status" role="status"></small>
+  </div>`;
+}
+
+function paintLatestRule() {
+  const display = $('latest-rule');
+  if (!display) return;
+  const latest = lossReviews.reduce((mostRecent, loss) => {
+    const review = loss.reflection;
+    return review?.nextRule && (!mostRecent || review.ruleAt > mostRecent.ruleAt) ? review : mostRecent;
+  }, null);
+  display.hidden = !latest;
+  display.textContent = latest ? '다음 판에 지킬 규칙 · ' + latest.nextRule : '';
+}
+
+function bindPlanEntry() {
+  paintLatestRule();
+  const reason = $('plan-reason');
+  if (!reason) return;
+  const exit = $('plan-exit');
+  const draft = s.planDraft ?? {reason: '', exit: ''};
+  reason.value = draft.reason;
+  exit.value = draft.exit;
+  reason.oninput = exit.oninput = () => {
+    s.planDraft = {reason: reason.value.slice(0, planLimit), exit: exit.value.slice(0, planLimit)};
+    $('trade-plan-status').textContent = save() ? '' : '계획을 브라우저에 저장하지 못했습니다.';
+  };
+}
+
+function isPositionAction(order) {
+  if (!order || typeof order.when !== 'string' || !timeText.test(order.when) || !tradeActions.has(order.action) ||
+      !Number.isFinite(order.price) || order.price <= 0 || !Number.isFinite(order.amount) || order.amount < 0 ||
+      ![.5, 1].includes(order.share)) return false;
+  return order.type === 'entry' ? openingSides.has(order.action) && isPlan(order.plan) &&
+    !!order.plan.reason.trim() && !!order.plan.exit.trim() : order.type === 'close' && !openingSides.has(order.action);
+}
+
+function isReflection(reflection) {
+  return reflection && judgments.has(reflection.judgment) &&
+    [reflection.reason, reflection.nextRule].every(value => typeof value === 'string' && value.length <= 600) &&
+    Number.isSafeInteger(reflection.ruleAt) && reflection.ruleAt >= 0;
+}
 
 function rememberLoss(reason, net, fees) {
   if (Math.round(net) >= 0) return;
@@ -187,7 +280,7 @@ function rememberLoss(reason, net, fees) {
   lossReviews.unshift({
     id: `${s.reviewId}-${s.trades}`, day: s.day, start: time(start), end: time(),
     side: s.pos, reason, net, fees, entry: s.entry, exit: price(), prices,
-    created: Date.now(), note: '', noteAt: 0
+    created: Date.now(), note: '', noteAt: 0, actions: [...s.positionActions]
   });
 }
 
@@ -242,6 +335,8 @@ function isStoredLoss(review) {
   const recovered = review.entry === null && review.exit === null && review.fees === null && review.prices?.length === 0;
   return (hasPrices || recovered) &&
     Array.isArray(review.prices) && review.prices.length <= N + 1 && review.prices.every(value => Number.isFinite(value) && value > 0) &&
+    (review.actions === undefined || (Array.isArray(review.actions) && review.actions.every(isPositionAction))) &&
+    (review.reflection === undefined || isReflection(review.reflection)) &&
     Number.isSafeInteger(review.created) && review.created >= 0 && review.created <= 8640000000000000 &&
     Number.isSafeInteger(review.noteAt) && review.noteAt >= 0 && typeof review.note === 'string' && review.note.length <= 600;
 }
@@ -255,6 +350,17 @@ function renderLossReview() {
   }).join('')}</div><div id="loss-detail" class="tile loss-detail" hidden></div>`;
 }
 
+function renderPlanComparison(loss) {
+  const orders = loss.actions ?? [];
+  const entries = orders.filter(order => order.type === 'entry');
+  return `<div class="review-compare">
+    <div><h5>진입 전 계획</h5>${entries.length ? `<ol>${entries.map(order => `<li>${order.when} · ${order.action}<br>진입 근거 · ${textHtml(order.plan.reason)}<br>청산 계획 · ${textHtml(order.plan.exit)}</li>`).join('')}</ol>` :
+      '<p>이 거래의 진입 전 계획은 기록되지 않았습니다.</p>'}</div>
+    <div><h5>실제 행동</h5>${orders.length ? `<ol>${orders.map(order => `<li>${order.when} · ${order.action} · ${order.price.toFixed(2)} · ${won(order.amount)}</li>`).join('')}</ol>` :
+      `<p>${loss.start} 진입 · ${loss.end} ${loss.reason}</p>`}</div>
+  </div>`;
+}
+
 function showLoss(index) {
   const loss = lossReviews[index];
   if (!loss) return;
@@ -266,23 +372,36 @@ function showLoss(index) {
     ${loss.entry === null ? '<p><small>이전 매매 기록에서 손실액을 계산했습니다. 진입가와 청산가가 저장되기 전의 거래입니다.</small></p>' :
       `<p>평균 진입가 ${loss.entry.toFixed(2)} · 청산가 ${loss.exit.toFixed(2)} · 수수료 ${won(loss.fees)}</p>`}
     ${loss.prices.length > 1 ? '<canvas id="loss-chart" role="img" aria-label="손실 거래의 진입부터 청산까지 5분 간격 가격"></canvas><small>점선은 평균 진입가입니다.</small>' : ''}
-    <label for="loss-note">복기 메모</label>
-    <textarea id="loss-note" maxlength="600" placeholder="이 거래에서 놓친 점이나 다음에 바꿀 점"></textarea>
-    <div class="game-actions"><button type="button" id="save-loss-note">메모 저장</button></div>
+    ${renderPlanComparison(loss)}
+    <label for="loss-judgment">계획 준수 여부</label>
+    <select id="loss-judgment">${[...judgments].map(([value, label]) => `<option value="${value}">${label}</option>`).join('')}</select>
+    <label for="loss-reason">계획이 어긋난 이유</label>
+    <textarea id="loss-reason" maxlength="600" placeholder="예상과 다른 흐름, 놓친 정보, 달라진 내 행동을 적어 보세요."></textarea>
+    <label for="loss-rule">다음 판에 지킬 규칙</label>
+    <textarea id="loss-rule" maxlength="600" placeholder="다음 주문 전에 확인할 행동을 한 문장으로 적어 보세요."></textarea>
+    ${loss.note ? '<label for="loss-note">이전 복기 메모</label><textarea id="loss-note" maxlength="600"></textarea>' : ''}
+    <div class="game-actions"><button type="button" id="save-loss-note">복기 저장</button></div>
     <small id="loss-note-status" role="status"></small>`;
-  $('loss-note').value = loss.note;
+  const previousReflection = loss.reflection;
+  $('loss-judgment').value = previousReflection?.judgment ?? (loss.actions?.some(order => order.type === 'entry') ? '' : 'unrecorded');
+  $('loss-reason').value = previousReflection?.reason ?? '';
+  $('loss-rule').value = previousReflection?.nextRule ?? '';
+  if ($('loss-note')) $('loss-note').value = loss.note;
   $('save-loss-note').onclick = () => {
-    const previous = loss.note;
-    const previousTime = loss.noteAt;
-    loss.note = $('loss-note').value;
-    loss.noteAt = Date.now();
+    const previous = {note: loss.note, noteAt: loss.noteAt, reflection: loss.reflection};
+    const nextRule = $('loss-rule').value.trim();
+    const now = Date.now();
+    loss.note = $('loss-note')?.value ?? loss.note;
+    loss.noteAt = now;
+    loss.reflection = {judgment: $('loss-judgment').value, reason: $('loss-reason').value.trim(), nextRule,
+      ruleAt: nextRule === previous.reflection?.nextRule ? previous.reflection.ruleAt : now};
     if (save()) {
-      $('loss-note-status').textContent = '메모를 저장했습니다.';
+      paintLatestRule();
+      $('loss-note-status').textContent = '복기를 저장했습니다.';
       return;
     }
-    loss.note = previous;
-    loss.noteAt = previousTime;
-    $('loss-note-status').textContent = '메모를 저장하지 못했습니다.';
+    Object.assign(loss, previous);
+    $('loss-note-status').textContent = '복기를 저장하지 못했습니다.';
   };
   drawLossChart();
   detail.scrollIntoView({block: 'nearest'});
@@ -353,6 +472,8 @@ function isSavedGame(game) {
       (game.pos !== 0 && game.entry <= 0)) return false;
   if (game.reviewId !== undefined && (typeof game.reviewId !== 'string' || !/^[a-z0-9-]{1,72}$/.test(game.reviewId) ||
       (game.entryBar !== null && (!Number.isInteger(game.entryBar) || game.entryBar < 0 || game.entryBar > game.k)))) return false;
+  if ((game.planDraft !== undefined && !isPlan(game.planDraft)) ||
+      (game.positionActions !== undefined && (!Array.isArray(game.positionActions) || !game.positionActions.every(isPositionAction)))) return false;
 
   const financials = ['cash', 'entry', 'size', 'open', 'start', 'bench', 'fees', 'peak', 'mdd', 'wins', 'trades', 'entryFee'];
   const isBar = bar => bar && [bar.o, bar.c, bar.h, bar.l].every(value => Number.isFinite(value) && value > 0);
@@ -372,8 +493,45 @@ function isSavedScore(score) {
     (score.mode === undefined || (isMode(score.mode, score.duration) && isDay(score.day)));
 }
 
+function gatherSavedGames(games, current, previous = null) {
+  const unique = new Map();
+  for (const game of [previous, ...games]) {
+    if (game && game.reviewId !== current?.reviewId && !unique.has(game.reviewId)) unique.set(game.reviewId, game);
+  }
+  return [...unique.values()];
+}
+
+function switchGame(game) {
+  const saved = gatherSavedGames(savedGames, game, s);
+  if (!save(game, archive, lossReviews, saved) && (s || savedGames.length)) {
+    const status = $('game-choice-status');
+    if (status) status.textContent = '게임을 저장하지 못했습니다. 기존 진행을 그대로 보관했습니다.';
+    return;
+  }
+  s = game;
+  savedGames = saved;
+  render();
+}
+
+function savedGameLabel(game) {
+  const mark = game.k ? game.bars[game.k - 1].c : game.open;
+  const asset = game.cash + (game.pos ? game.pos * game.size * (mark / game.entry - 1) : 0);
+  const phase = game.done ? '종료' : game.k === N ? '장 마감' : time(game.k);
+  return `${modeLabel(game.mode, game.duration)} · ${game.day}일차 ${phase} · ${won(asset)}`;
+}
+
+function renderSavedGames() {
+  if (!s && !savedGames.length) {
+    return archive.length ? '<p><small>이전 게임 기록에는 성적 요약만 남아 있습니다. 이어하려면 진행 상태가 저장된 파일을 불러오세요.</small></p>' : '';
+  }
+  return `<div class="tile saved-panel"><h3>저장된 게임</h3><div id="saved-game-list" class="saved-list">
+    ${s ? `<button type="button" id="cancel-start">현재 게임 이어하기 · ${savedGameLabel(s)}</button>` : ''}
+    ${savedGames.map((game, index) => `<button type="button" data-saved-game="${index}">이전 게임 열기 · ${savedGameLabel(game)}</button>`).join('')}
+  </div></div>`;
+}
+
 function downloadSaveFile() {
-  const data = JSON.stringify({format: saveFileFormat, version: 1, s, archive, lossReviews});
+  const data = JSON.stringify({format: saveFileFormat, version: 1, s, archive, lossReviews, savedGames});
   const url = URL.createObjectURL(new Blob([data], {type: 'application/json'}));
   const link = document.createElement('a');
   link.href = url;
@@ -391,14 +549,14 @@ async function loadSaveFile(file) {
     if (incoming?.format !== saveFileFormat || incoming.version !== 1 ||
         (incoming.s !== null && !isSavedGame(incoming.s)) ||
         !Array.isArray(incoming.archive) || !incoming.archive.every(isSavedScore) ||
-        (incoming.lossReviews !== undefined && (!Array.isArray(incoming.lossReviews) || !incoming.lossReviews.every(isStoredLoss)))) throw new Error('Invalid save file');
+        (incoming.lossReviews !== undefined && (!Array.isArray(incoming.lossReviews) || !incoming.lossReviews.every(isStoredLoss))) ||
+        (incoming.savedGames !== undefined && (!Array.isArray(incoming.savedGames) || !incoming.savedGames.every(isSavedGame)))) throw new Error('Invalid save file');
   } catch {
     $('save-message').textContent = '게임에서 내려받은 저장 파일을 선택해 주세요.';
     return;
   }
 
-  if (s && !s.done && incoming.s && !confirm('현재 진행 중인 게임을 저장 파일의 게임으로 바꿀까요? 현재 진행도 보관하려면 먼저 저장 파일로 내려받으세요.')) return;
-
+  const fileHasGame = incoming.s !== null;
   const game = incoming.s ?? s;
   const scoreKey = r => JSON.stringify([r.date, r.mode, r.duration, r.day, r.status, r.r, r.mdd, r.win]);
   const scores = [...new Map([...incoming.archive, ...archive].map(record => [scoreKey(record), record])).values()];
@@ -408,22 +566,32 @@ async function loadSaveFile(file) {
   }
   const reviews = [...merged.values()];
   restoreLossHistory(game, reviews);
+  for (const item of incoming.savedGames ?? []) restoreLossHistory(item, reviews);
   reviews.sort((a, b) => b.created - a.created);
-  if (!save(game, scores, reviews)) {
+  if (s && fileHasGame) {
+    const message = s.reviewId === game.reviewId ? '현재 게임을 파일에 담긴 시점으로 바꿀까요?' : '현재 게임을 보관하고 저장 파일의 게임을 열까요?';
+    if (!confirm(message)) return;
+  }
+  const saved = gatherSavedGames([...savedGames, ...(incoming.savedGames ?? [])], game, s);
+  if (!save(game, scores, reviews, saved)) {
     $('save-message').textContent = '이 브라우저에 저장할 수 없어 기존 게임을 유지했습니다.';
     return;
   }
   s = game;
   archive = scores;
   lossReviews = reviews;
+  savedGames = saved;
   render();
-  $('save-message').textContent = '저장 파일을 불러왔습니다.';
+  let message = '성적·복기 기록만 불러왔습니다. 이 파일에는 이어갈 게임이 담겨 있지 않습니다.';
+  if (fileHasGame) message = game.done ? '완료한 게임을 불러왔습니다. 무제한으로 이어할 수 있습니다.' : '진행 중이던 게임을 불러왔습니다.';
+  else if (incoming.savedGames?.length) message = '이어서 열 수 있는 게임을 보관했습니다. 저장된 게임에서 선택하세요.';
+  $('save-message').textContent = message;
 }
 
 function renderSaveControls() {
   return `<div class="save-controls">
     <div class="game-actions">
-      ${s || archive.length ? '<button type="button" id="download-save">저장 파일 내려받기</button>' : ''}
+      ${s || archive.length || lossReviews.length || savedGames.length ? '<button type="button" id="download-save">저장 파일 내려받기</button>' : ''}
       <button type="button" id="open-save">저장 파일 불러오기</button>
       <input id="save-file" type="file" accept=".json,application/json" aria-label="저장 파일" hidden>
     </div>
@@ -447,7 +615,7 @@ function bindSaveControls() {
 function renderArchive() {
   const rows = archive.map(r => {
     const mode = r.mode ? ` · ${modeLabel(r.mode, r.duration)} · ${r.day}일차` : '';
-    const date = r.date.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+    const date = textHtml(r.date);
     return `<tr><td>${date}${mode} ${r.status}</td><td>${pct(r.r)}</td><td>MDD ${r.mdd.toFixed(2)}%</td><td>승률 ${r.win.toFixed(1)}%</td></tr>`;
   });
   return `<h3>이전 게임 기록</h3><table>${rows.join('')}</table>`;
@@ -455,6 +623,8 @@ function renderArchive() {
 
 function renderStart() {
   $('app').innerHTML = `
+    ${renderSavedGames()}
+    <p id="latest-rule" class="next-rule" hidden></p>
     <form id="start-form" class="tile start-panel">
       <fieldset>
         <legend>거래일 설정</legend>
@@ -468,8 +638,8 @@ function renderStart() {
       </fieldset>
       <div class="game-actions">
         <button type="submit">게임 시작</button>
-        ${s ? '<button type="button" id="cancel-start">돌아가기</button>' : ''}
       </div>
+      <small id="game-choice-status" role="status"></small>
     </form>
     ${renderSaveControls()}
     ${renderLossReview()}
@@ -491,15 +661,17 @@ function renderStart() {
       duration = customDays.valueAsNumber;
       if (!Number.isSafeInteger(duration) || duration < 1) return;
     }
-    if (s && !s.done) {
-      if (!confirm('현재 게임을 종료하고 성적을 저장한 뒤 새 게임을 시작할까요?')) return;
-      finishGame('중도 종료');
-    }
     fresh(mode, duration);
   };
   if ($('cancel-start')) $('cancel-start').onclick = render;
+  const list = $('saved-game-list');
+  if (list) list.onclick = event => {
+    const button = event.target.closest('button[data-saved-game]');
+    if (button) switchGame(savedGames[Number(button.dataset.savedGame)]);
+  };
   bindSaveControls();
   bindLossReview();
+  paintLatestRule();
 }
 
 function render() {
@@ -524,6 +696,7 @@ function render() {
   $('app').innerHTML = `
     <p>${day} · ${status} · ${saved ? '자동 저장됨' : '저장 실패'}</p>
     ${renderSaveControls()}
+    ${savedGames.length ? btn('saved-games', '저장된 게임 보기') : ''}
     <div class="grid">
       ${tile('평가자산', won(eq()))}
       ${tile('누적 수익률', pct((eq() / I - 1) * 100))}
@@ -533,6 +706,7 @@ function render() {
     <p><span style="color:#efb72d">━ MA5 ${ma(a, i, 5).toFixed(2)}</span>　<span style="color:#b78aff">━ MA20 ${ma(a, i, 20).toFixed(2)}</span></p>
     <canvas id="chart"></canvas>
     <p>포지션: ${position} · 진입가 ${s.entry.toFixed(2)} · ${won(s.size)}</p>
+    ${!advanceDisabled && !s.ruined ? renderPlanEntry() : '<p id="latest-rule" class="next-rule" hidden></p>'}
     <section>
       ${btn('buy', '▲ 매수', !canTrade(1, 1))}
       ${btn('sell', '▼ 매도', !canTrade(-1, 1))}
@@ -582,6 +756,7 @@ function render() {
   on('next', next);
   on('continue', continueUnlimited);
   on('reset', renderStart);
+  on('saved-games', renderStart);
   on('finish', () => {
     if (confirm('현재까지의 성적을 저장하고 게임을 종료할까요?')) {
       finishGame('완료');
@@ -590,6 +765,7 @@ function render() {
   });
   bindSaveControls();
   bindLossReview();
+  bindPlanEntry();
   draw();
 }
 
@@ -603,6 +779,8 @@ function restoreGame() {
   }
   if (Array.isArray(stored?.archive)) archive = stored.archive;
   if (Array.isArray(stored?.lossReviews)) lossReviews = stored.lossReviews.filter(isStoredLoss);
+  if (Array.isArray(stored?.savedGames)) savedGames = stored.savedGames.filter(isSavedGame);
+  for (const item of savedGames) restoreLossHistory(item, lossReviews);
   s = stored?.s || null;
   if (s && !s.mode) {
     // The original version always started a three-day game on the first visit.
