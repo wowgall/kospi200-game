@@ -7,6 +7,10 @@
 .duration-option[hidden]{display:none}
 .duration-option input{box-sizing:border-box;width:100%;max-width:220px;padding:8px;color:inherit;background:#101722;border:1px solid #526078;border-radius:6px;font:inherit}
 .game-actions{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+.save-controls{margin:12px 0;color:#aab7c9}
+.save-controls .game-actions{margin-bottom:4px}
+.save-controls small{display:block}
+.save-controls [role=status]:not(:empty){margin-top:4px;color:#eee}
 </style><h2>코스피200 선물 모의투자</h2><div id="app"></div><script>
 const I=1e8,N=81,F=.00003,K='kospi-game-v1',CHALLENGE_DAYS=3;let s=null,archive=[];const $=id=>document.getElementById(id),g=()=>Math.sqrt(-2*Math.log(Math.max(Math.random(),1e-9)))*Math.cos(2*Math.PI*Math.random()),won=v=>Math.round(v).toLocaleString('ko-KR')+'원',pct=v=>(v>=0?'+':'')+v.toFixed(2)+'%';
 function gen(p,n){let a=[],d=0;for(let i=0;i<n;i++){if(i%13===0)d=g()*.00035;let o=p,c=Math.max(1,o*(1+d+g()*.0013));a.push({o,c,h:Math.max(o,c)*(1+Math.random()*.0006),l:Math.min(o,c)*(1-Math.random()*.0006)});p=c}return a}
@@ -20,7 +24,14 @@ function fresh(mode, duration) {
   };
   render();
 }
-function save(){try{localStorage.setItem(K,JSON.stringify({s,archive}));return true}catch(e){return false}}
+function save(game = s, scores = archive) {
+  try {
+    localStorage.setItem(K, JSON.stringify({s: game, archive: scores}));
+    return true;
+  } catch {
+    return false;
+  }
+}
 const price=()=>s.k?s.bars[s.k-1].c:s.open,pnl=()=>s.pos?s.pos*s.size*(price()/s.entry-1):0,eq=()=>s.cash+pnl();
 function time(){let t=525+s.k*5;return String(Math.floor(t/60)).padStart(2,'0')+':'+String(t%60).padStart(2,'0')}
 function risk(){s.peak=Math.max(s.peak,eq());s.mdd=Math.max(s.mdd,100*(1-eq()/s.peak))}
@@ -86,10 +97,106 @@ function continueUnlimited() {
 }
 
 function ma(a,i,n){return a.slice(i-n+1,i+1).reduce((t,b)=>t+b.c,0)/n}
+const saveFileFormat = 'kospi200-game-save';
+const tradeActions = new Set(['매수', '매도', '반대매매 청산', '증거금 소진', '장 마감 강제청산', '수동 청산', '중도 종료', '게임 종료 청산']);
+const isDay = value => Number.isSafeInteger(value) && value > 0;
+const isMode = (mode, duration) => (
+  (mode === 'challenge' && duration === CHALLENGE_DAYS) ||
+  (mode === 'custom' && isDay(duration)) ||
+  (mode === 'unlimited' && duration === null)
+);
+
+function isSavedGame(game) {
+  if (!game || !isMode(game.mode, game.duration) || !isDay(game.day) ||
+      !Number.isInteger(game.k) || game.k < 0 || game.k > N ||
+      ![-1, 0, 1].includes(game.pos) || typeof game.done !== 'boolean' ||
+      typeof game.ruined !== 'boolean' || game.peak <= 0 || game.open <= 0 ||
+      (game.pos !== 0 && game.entry <= 0)) return false;
+
+  const financials = ['cash', 'entry', 'size', 'open', 'start', 'bench', 'fees', 'peak', 'mdd', 'wins', 'trades', 'entryFee'];
+  const isBar = bar => bar && [bar.o, bar.c, bar.h, bar.l].every(value => Number.isFinite(value) && value > 0);
+  return financials.every(key => Number.isFinite(game[key])) &&
+    Array.isArray(game.prior) && game.prior.length === 40 && game.prior.every(isBar) &&
+    Array.isArray(game.bars) && game.bars.length === N && game.bars.every(isBar) &&
+    Array.isArray(game.results) && game.results.every(row => Array.isArray(row) && row.length === 4 && isDay(row[0]) && row.slice(1).every(Number.isFinite)) &&
+    Array.isArray(game.logs) && game.logs.every(row => Array.isArray(row) && row.length === 4 && isDay(row[0]) &&
+      typeof row[1] === 'string' && /^\d{2}:\d{2}$/.test(row[1]) && tradeActions.has(row[2]) && Number.isFinite(row[3]));
+}
+
+function isSavedScore(score) {
+  return score && typeof score.date === 'string' && score.date.length <= 120 &&
+    ['완료', '중도 종료'].includes(score.status) && [score.r, score.mdd, score.win].every(Number.isFinite) &&
+    (score.mode === undefined || (isMode(score.mode, score.duration) && isDay(score.day)));
+}
+
+function downloadSaveFile() {
+  const data = JSON.stringify({format: saveFileFormat, version: 1, s, archive});
+  const url = URL.createObjectURL(new Blob([data], {type: 'application/json'}));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'kospi200-game-save.json';
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function loadSaveFile(file) {
+  let incoming;
+  try {
+    incoming = JSON.parse(await file.text());
+    if (incoming?.format !== saveFileFormat || incoming.version !== 1 ||
+        (incoming.s !== null && !isSavedGame(incoming.s)) ||
+        !Array.isArray(incoming.archive) || !incoming.archive.every(isSavedScore)) throw new Error('Invalid save file');
+  } catch {
+    $('save-message').textContent = '게임에서 내려받은 저장 파일을 선택해 주세요.';
+    return;
+  }
+
+  if (s && !s.done && incoming.s && !confirm('현재 진행 중인 게임을 저장 파일의 게임으로 바꿀까요? 현재 진행도 보관하려면 먼저 저장 파일로 내려받으세요.')) return;
+
+  const game = incoming.s ?? s;
+  const scoreKey = r => JSON.stringify([r.date, r.mode, r.duration, r.day, r.status, r.r, r.mdd, r.win]);
+  const scores = [...new Map([...incoming.archive, ...archive].map(record => [scoreKey(record), record])).values()];
+  if (!save(game, scores)) {
+    $('save-message').textContent = '이 브라우저에 저장할 수 없어 기존 게임을 유지했습니다.';
+    return;
+  }
+  s = game;
+  archive = scores;
+  render();
+  $('save-message').textContent = '저장 파일을 불러왔습니다.';
+}
+
+function renderSaveControls() {
+  return `<div class="save-controls">
+    <div class="game-actions">
+      ${s || archive.length ? '<button type="button" id="download-save">저장 파일 내려받기</button>' : ''}
+      <button type="button" id="open-save">저장 파일 불러오기</button>
+      <input id="save-file" type="file" accept=".json,application/json" aria-label="저장 파일" hidden>
+    </div>
+    <small>다른 브라우저나 기기에서 이어하려면 저장 파일을 옮겨 불러오세요.</small>
+    <small id="save-message" role="status"></small>
+  </div>`;
+}
+
+function bindSaveControls() {
+  const input = $('save-file');
+  const download = $('download-save');
+  if (download) download.onclick = downloadSaveFile;
+  $('open-save').onclick = () => input.click();
+  input.onchange = () => {
+    const file = input.files[0];
+    input.value = '';
+    if (file) void loadSaveFile(file);
+  };
+}
+
 function renderArchive() {
   const rows = archive.map(r => {
     const mode = r.mode ? ` · ${modeLabel(r.mode, r.duration)} · ${r.day}일차` : '';
-    return `<tr><td>${r.date}${mode} ${r.status}</td><td>${pct(r.r)}</td><td>MDD ${r.mdd.toFixed(2)}%</td><td>승률 ${r.win.toFixed(1)}%</td></tr>`;
+    const date = r.date.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+    return `<tr><td>${date}${mode} ${r.status}</td><td>${pct(r.r)}</td><td>MDD ${r.mdd.toFixed(2)}%</td><td>승률 ${r.win.toFixed(1)}%</td></tr>`;
   });
   return `<h3>이전 게임 기록</h3><table>${rows.join('')}</table>`;
 }
@@ -112,6 +219,7 @@ function renderStart() {
         ${s ? '<button type="button" id="cancel-start">돌아가기</button>' : ''}
       </div>
     </form>
+    ${renderSaveControls()}
     ${archive.length ? renderArchive() : ''}`;
 
   const form = $('start-form');
@@ -137,6 +245,7 @@ function renderStart() {
     fresh(mode, duration);
   };
   if ($('cancel-start')) $('cancel-start').onclick = render;
+  bindSaveControls();
 }
 
 function render() {
@@ -161,6 +270,7 @@ function render() {
 
   $('app').innerHTML = `
     <p>${day} · ${status} · ${saved ? '자동 저장됨' : '저장 실패'}</p>
+    ${renderSaveControls()}
     <div class="grid">
       ${tile('평가자산', won(eq()))}
       ${tile('누적 수익률', pct((eq() / I - 1) * 100))}
@@ -217,6 +327,7 @@ function render() {
       render();
     }
   });
+  bindSaveControls();
   draw();
 }
 
