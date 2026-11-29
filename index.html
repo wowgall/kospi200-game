@@ -12,8 +12,17 @@
 .save-controls small{display:block}
 .save-controls [role=status]:not(:empty){margin-top:4px;color:#eee}
 .half-orders{grid-template-columns:repeat(2,minmax(0,1fr))}
+.loss-list{display:grid;gap:6px;max-height:290px;overflow:auto}
+.loss-list button{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 12px;text-align:left}
+.loss-value{color:#ffada9}
+.loss-detail{margin:10px 0}
+.loss-detail h4{margin:0 0 8px}
+.loss-detail p{margin:7px 0}
+.loss-detail canvas{height:148px}
+.loss-detail textarea{display:block;box-sizing:border-box;width:100%;min-height:72px;padding:8px;border:1px solid #526078;border-radius:6px;background:#101722;color:inherit;font:inherit;resize:vertical}
 </style><h2>코스피200 선물 모의투자</h2><div id="app"></div><script>
 const I=1e8,N=81,F=.00003,K='kospi-game-v1',CHALLENGE_DAYS=3;let s=null,archive=[];const $=id=>document.getElementById(id),g=()=>Math.sqrt(-2*Math.log(Math.max(Math.random(),1e-9)))*Math.cos(2*Math.PI*Math.random()),won=v=>Math.round(v).toLocaleString('ko-KR')+'원',pct=v=>(v>=0?'+':'')+v.toFixed(2)+'%';
+let lossReviews = [], visibleLoss = null;
 function gen(p,n){let a=[],d=0;for(let i=0;i<n;i++){if(i%13===0)d=g()*.00035;let o=p,c=Math.max(1,o*(1+d+g()*.0013));a.push({o,c,h:Math.max(o,c)*(1+Math.random()*.0006),l:Math.min(o,c)*(1-Math.random()*.0006)});p=c}return a}
 function fresh(mode, duration) {
   const prior = gen(400, 40);
@@ -21,20 +30,21 @@ function fresh(mode, duration) {
   s = {
     mode, duration, day: 1, k: 0, cash: I, pos: 0, entry: 0, size: 0, allocation: 0,
     prior, open, bars: gen(open, N), start: I, results: [], logs: [], bench: I,
-    fees: 0, peak: I, mdd: 0, done: false, ruined: false, wins: 0, trades: 0, entryFee: 0
+    fees: 0, peak: I, mdd: 0, done: false, ruined: false, wins: 0, trades: 0, entryFee: 0,
+    reviewId: Date.now().toString(36) + '-' + Math.random().toString(36).slice(2), entryBar: null
   };
   render();
 }
-function save(game = s, scores = archive) {
+function save(game = s, scores = archive, reviews = lossReviews) {
   try {
-    localStorage.setItem(K, JSON.stringify({s: game, archive: scores}));
+    localStorage.setItem(K, JSON.stringify({s: game, archive: scores, lossReviews: reviews}));
     return true;
   } catch {
     return false;
   }
 }
 const price=()=>s.k?s.bars[s.k-1].c:s.open,pnl=()=>s.pos?s.pos*s.size*(price()/s.entry-1):0,eq=()=>s.cash+pnl();
-function time(){let t=525+s.k*5;return String(Math.floor(t/60)).padStart(2,'0')+':'+String(t%60).padStart(2,'0')}
+function time(bar = s.k){let t=525+bar*5;return String(Math.floor(t/60)).padStart(2,'0')+':'+String(t%60).padStart(2,'0')}
 function risk(){s.peak=Math.max(s.peak,eq());s.mdd=Math.max(s.mdd,100*(1-eq()/s.peak))}
 function log(t,v){s.logs.unshift([s.day,time(),t,v])}
 function usedAllocation() {
@@ -59,7 +69,9 @@ function close(action, share = 1) {
   s.cash += realized;
   s.fees += fee;
   s.trades++;
-  if (realized - entryFee > 0) s.wins++;
+  const net = realized - entryFee;
+  if (net > 0) s.wins++;
+  rememberLoss(action, net, entryFee + fee);
   log(action, realized);
   s.allocation = usedAllocation() * (1 - share);
   s.size *= 1 - share;
@@ -67,6 +79,7 @@ function close(action, share = 1) {
   if (share === 1) {
     s.pos = 0;
     s.entry = 0;
+    s.entryBar = null;
   }
   risk();
 }
@@ -85,6 +98,7 @@ function trade(direction, share = 1) {
     const fillPrice = price();
     const quantity = s.pos ? s.size / s.entry : 0;
     const fee = size * F;
+    if (!s.pos) s.entryBar = s.k;
     s.allocation = Math.min(1, usedAllocation() + share);
     s.entryFee = (s.pos ? s.entryFee : 0) + fee;
     s.size += size;
@@ -161,6 +175,169 @@ const tradeActions = new Set([
   '매수', '매도', '1/2 매수', '1/2 매도', '1/2 매수 청산', '1/2 매도 청산',
   '반대매매 청산', '증거금 소진', '장 마감 강제청산', '수동 청산', '중도 종료', '게임 종료 청산'
 ]);
+const openingSides = new Map([['매수', 1], ['1/2 매수', 1], ['매도', -1], ['1/2 매도', -1]]);
+const partialCloses = new Set(['1/2 매수 청산', '1/2 매도 청산']);
+const timeText = /^\d{2}:\d{2}$/;
+
+function rememberLoss(reason, net, fees) {
+  if (Math.round(net) >= 0) return;
+  const start = s.entryBar ?? s.k;
+  const openedPrice = start ? s.bars[start - 1].c : s.open;
+  const prices = [openedPrice, ...s.bars.slice(start, s.k).map(bar => bar.c)].map(value => Number(value.toFixed(4)));
+  lossReviews.unshift({
+    id: `${s.reviewId}-${s.trades}`, day: s.day, start: time(start), end: time(),
+    side: s.pos, reason, net, fees, entry: s.entry, exit: price(), prices,
+    created: Date.now(), note: '', noteAt: 0
+  });
+}
+
+function restoreLossHistory(game, reviews) {
+  if (!game || game.reviewId) return;
+  const seed = JSON.stringify([game.open, game.day, game.logs.at(-1)]);
+  let hash = 2166136261;
+  for (const character of seed) hash = Math.imul(hash ^ character.codePointAt(0), 16777619);
+  game.reviewId = 'legacy-' + (hash >>> 0).toString(36);
+
+  const known = new Set(reviews.map(review => review.id));
+  let start = '', side = 0, entryFees = 0, closes = 0;
+  for (const [day, when, action, amount] of [...game.logs].reverse()) {
+    const direction = openingSides.get(action);
+    if (direction) {
+      if (side !== direction) {
+        start = when;
+        side = direction;
+        entryFees = 0;
+      }
+      entryFees -= amount;
+      continue;
+    }
+    if (!side || !tradeActions.has(action)) continue;
+    const share = partialCloses.has(action) ? .5 : 1;
+    const allocatedFee = entryFees * share;
+    const net = amount - allocatedFee;
+    const id = `${game.reviewId}-${++closes}`;
+    if (Math.round(net) < 0 && !known.has(id)) {
+      reviews.unshift({id, day, start, end: when, side, reason: action, net,
+        fees: null, entry: null, exit: null, prices: [], created: 0, note: '', noteAt: 0});
+    }
+    entryFees -= allocatedFee;
+    if (share === 1) side = 0;
+  }
+
+  game.entryBar = null;
+  if (game.pos && timeText.test(start)) {
+    const [hour, minute] = start.split(':').map(Number);
+    const bar = (hour * 60 + minute - 525) / 5;
+    if (Number.isInteger(bar) && bar >= 0 && bar <= game.k) game.entryBar = bar;
+  }
+}
+
+function isStoredLoss(review) {
+  if (!review || typeof review.id !== 'string' || !/^[a-z0-9-]{1,96}$/.test(review.id) ||
+      !isDay(review.day) || typeof review.start !== 'string' || typeof review.end !== 'string' ||
+      !timeText.test(review.start) || !timeText.test(review.end) || ![-1, 1].includes(review.side) ||
+      !tradeActions.has(review.reason) || openingSides.has(review.reason) ||
+      !Number.isFinite(review.net) || Math.round(review.net) >= 0) return false;
+  const hasPrices = [review.entry, review.exit].every(value => Number.isFinite(value) && value > 0) && Number.isFinite(review.fees) && review.fees >= 0;
+  const recovered = review.entry === null && review.exit === null && review.fees === null && review.prices?.length === 0;
+  return (hasPrices || recovered) &&
+    Array.isArray(review.prices) && review.prices.length <= N + 1 && review.prices.every(value => Number.isFinite(value) && value > 0) &&
+    Number.isSafeInteger(review.created) && review.created >= 0 && review.created <= 8640000000000000 &&
+    Number.isSafeInteger(review.noteAt) && review.noteAt >= 0 && typeof review.note === 'string' && review.note.length <= 600;
+}
+
+function renderLossReview() {
+  const heading = '<h3>손실 매매 복기</h3>';
+  if (!lossReviews.length) return heading + '<p><small>수수료를 포함해 손실로 청산한 매매가 여기에 표시됩니다.</small></p>';
+  return `${heading}<div class="loss-list" id="loss-list">${lossReviews.map((r, index) => {
+    const date = r.created ? new Date(r.created).toLocaleDateString('ko-KR') + ' · ' : '';
+    return `<button type="button" data-loss="${index}"><span>${date}${r.day}일차 ${r.start}–${r.end} · ${r.side === 1 ? '매수' : '공매도'} · ${r.reason}</span><span class="loss-value">${won(r.net)}</span></button>`;
+  }).join('')}</div><div id="loss-detail" class="tile loss-detail" hidden></div>`;
+}
+
+function showLoss(index) {
+  const loss = lossReviews[index];
+  if (!loss) return;
+  visibleLoss = loss;
+  const detail = $('loss-detail');
+  detail.hidden = false;
+  detail.innerHTML = `<h4>${loss.day}일차 ${loss.start}–${loss.end} · 순손실 <span class="loss-value">${won(loss.net)}</span></h4>
+    <p>${loss.side === 1 ? '매수' : '공매도'} · ${loss.reason}</p>
+    ${loss.entry === null ? '<p><small>이전 매매 기록에서 손실액을 계산했습니다. 진입가와 청산가가 저장되기 전의 거래입니다.</small></p>' :
+      `<p>평균 진입가 ${loss.entry.toFixed(2)} · 청산가 ${loss.exit.toFixed(2)} · 수수료 ${won(loss.fees)}</p>`}
+    ${loss.prices.length > 1 ? '<canvas id="loss-chart" role="img" aria-label="손실 거래의 진입부터 청산까지 5분 간격 가격"></canvas><small>점선은 평균 진입가입니다.</small>' : ''}
+    <label for="loss-note">복기 메모</label>
+    <textarea id="loss-note" maxlength="600" placeholder="이 거래에서 놓친 점이나 다음에 바꿀 점"></textarea>
+    <div class="game-actions"><button type="button" id="save-loss-note">메모 저장</button></div>
+    <small id="loss-note-status" role="status"></small>`;
+  $('loss-note').value = loss.note;
+  $('save-loss-note').onclick = () => {
+    const previous = loss.note;
+    const previousTime = loss.noteAt;
+    loss.note = $('loss-note').value;
+    loss.noteAt = Date.now();
+    if (save()) {
+      $('loss-note-status').textContent = '메모를 저장했습니다.';
+      return;
+    }
+    loss.note = previous;
+    loss.noteAt = previousTime;
+    $('loss-note-status').textContent = '메모를 저장하지 못했습니다.';
+  };
+  drawLossChart();
+  detail.scrollIntoView({block: 'nearest'});
+}
+
+function bindLossReview() {
+  const list = $('loss-list');
+  if (!list) return;
+  list.onclick = event => {
+    const row = event.target.closest('button[data-loss]');
+    if (row) showLoss(Number(row.dataset.loss));
+  };
+}
+
+function drawLossChart() {
+  const canvas = $('loss-chart');
+  if (!canvas || !visibleLoss) return;
+  const {prices, start, end, entry} = visibleLoss;
+  const width = canvas.clientWidth;
+  const height = 148;
+  if (width < 80) return;
+  const density = devicePixelRatio || 1;
+  canvas.width = width * density;
+  canvas.height = height * density;
+  const ctx = canvas.getContext('2d');
+  ctx.scale(density, density);
+  const min = Math.min(entry, ...prices);
+  const max = Math.max(entry, ...prices);
+  const padding = Math.max((max - min) * .12, .05);
+  const x = index => 8 + index * (width - 64) / (prices.length - 1);
+  const y = value => 8 + (max + padding - value) * 110 / (max - min + 2 * padding);
+  ctx.strokeStyle = '#8294ac';
+  ctx.setLineDash([4, 4]);
+  ctx.beginPath();
+  ctx.moveTo(8, y(entry));
+  ctx.lineTo(width - 56, y(entry));
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.strokeStyle = '#89b4ff';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  prices.forEach((value, index) => index ? ctx.lineTo(x(index), y(value)) : ctx.moveTo(x(index), y(value)));
+  ctx.stroke();
+  ctx.fillStyle = '#ffada9';
+  ctx.beginPath();
+  ctx.arc(x(prices.length - 1), y(prices.at(-1)), 3.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#aab7c9';
+  ctx.font = '12px system-ui';
+  ctx.fillText(start, 8, 138);
+  ctx.fillText(end, width - 91, 138);
+  ctx.fillText(max.toFixed(2), width - 52, y(max));
+  if (max !== min) ctx.fillText(min.toFixed(2), width - 52, y(min));
+}
+
 const isDay = value => Number.isSafeInteger(value) && value > 0;
 const isMode = (mode, duration) => (
   (mode === 'challenge' && duration === CHALLENGE_DAYS) ||
@@ -174,6 +351,8 @@ function isSavedGame(game) {
       ![-1, 0, 1].includes(game.pos) || typeof game.done !== 'boolean' ||
       typeof game.ruined !== 'boolean' || game.peak <= 0 || game.open <= 0 ||
       (game.pos !== 0 && game.entry <= 0)) return false;
+  if (game.reviewId !== undefined && (typeof game.reviewId !== 'string' || !/^[a-z0-9-]{1,72}$/.test(game.reviewId) ||
+      (game.entryBar !== null && (!Number.isInteger(game.entryBar) || game.entryBar < 0 || game.entryBar > game.k)))) return false;
 
   const financials = ['cash', 'entry', 'size', 'open', 'start', 'bench', 'fees', 'peak', 'mdd', 'wins', 'trades', 'entryFee'];
   const isBar = bar => bar && [bar.o, bar.c, bar.h, bar.l].every(value => Number.isFinite(value) && value > 0);
@@ -194,7 +373,7 @@ function isSavedScore(score) {
 }
 
 function downloadSaveFile() {
-  const data = JSON.stringify({format: saveFileFormat, version: 1, s, archive});
+  const data = JSON.stringify({format: saveFileFormat, version: 1, s, archive, lossReviews});
   const url = URL.createObjectURL(new Blob([data], {type: 'application/json'}));
   const link = document.createElement('a');
   link.href = url;
@@ -211,7 +390,8 @@ async function loadSaveFile(file) {
     incoming = JSON.parse(await file.text());
     if (incoming?.format !== saveFileFormat || incoming.version !== 1 ||
         (incoming.s !== null && !isSavedGame(incoming.s)) ||
-        !Array.isArray(incoming.archive) || !incoming.archive.every(isSavedScore)) throw new Error('Invalid save file');
+        !Array.isArray(incoming.archive) || !incoming.archive.every(isSavedScore) ||
+        (incoming.lossReviews !== undefined && (!Array.isArray(incoming.lossReviews) || !incoming.lossReviews.every(isStoredLoss)))) throw new Error('Invalid save file');
   } catch {
     $('save-message').textContent = '게임에서 내려받은 저장 파일을 선택해 주세요.';
     return;
@@ -222,12 +402,20 @@ async function loadSaveFile(file) {
   const game = incoming.s ?? s;
   const scoreKey = r => JSON.stringify([r.date, r.mode, r.duration, r.day, r.status, r.r, r.mdd, r.win]);
   const scores = [...new Map([...incoming.archive, ...archive].map(record => [scoreKey(record), record])).values()];
-  if (!save(game, scores)) {
+  const merged = new Map(lossReviews.map(review => [review.id, review]));
+  for (const review of incoming.lossReviews ?? []) {
+    if (!merged.has(review.id) || review.noteAt >= merged.get(review.id).noteAt) merged.set(review.id, review);
+  }
+  const reviews = [...merged.values()];
+  restoreLossHistory(game, reviews);
+  reviews.sort((a, b) => b.created - a.created);
+  if (!save(game, scores, reviews)) {
     $('save-message').textContent = '이 브라우저에 저장할 수 없어 기존 게임을 유지했습니다.';
     return;
   }
   s = game;
   archive = scores;
+  lossReviews = reviews;
   render();
   $('save-message').textContent = '저장 파일을 불러왔습니다.';
 }
@@ -284,6 +472,7 @@ function renderStart() {
       </div>
     </form>
     ${renderSaveControls()}
+    ${renderLossReview()}
     ${archive.length ? renderArchive() : ''}`;
 
   const form = $('start-form');
@@ -310,6 +499,7 @@ function renderStart() {
   };
   if ($('cancel-start')) $('cancel-start').onclick = render;
   bindSaveControls();
+  bindLossReview();
 }
 
 function render() {
@@ -372,6 +562,7 @@ function render() {
     <table><tr><th>일차</th><th>지수</th><th>내 수익률</th><th>자산</th></tr>${results}</table>
     <h3>매매 기록</h3>
     <div style="max-height:180px;overflow:auto"><table>${logs}</table></div>
+    ${renderLossReview()}
     ${renderArchive()}
     <div class="game-actions">
       ${btn('reset', '새 게임')}
@@ -398,6 +589,7 @@ function render() {
     }
   });
   bindSaveControls();
+  bindLossReview();
   draw();
 }
 
@@ -410,6 +602,7 @@ function restoreGame() {
     return;
   }
   if (Array.isArray(stored?.archive)) archive = stored.archive;
+  if (Array.isArray(stored?.lossReviews)) lossReviews = stored.lossReviews.filter(isStoredLoss);
   s = stored?.s || null;
   if (s && !s.mode) {
     // The original version always started a three-day game on the first visit.
@@ -420,9 +613,10 @@ function restoreGame() {
     s.mode = 'challenge';
     s.duration = CHALLENGE_DAYS;
   }
+  restoreLossHistory(s, lossReviews);
 }
 
 restoreGame();
 render();
-window.addEventListener('resize', draw);
+window.addEventListener('resize', () => { draw(); drawLossChart(); });
 </script></html>
