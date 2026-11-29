@@ -32,10 +32,20 @@
 .next-rule{padding:8px 10px;margin:8px 0;border-left:3px solid #efb72d;overflow-wrap:anywhere;white-space:pre-wrap}
 .saved-list{display:grid;gap:8px;max-height:270px;overflow:auto}
 .saved-list button{text-align:left}
+.cloud-sync{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;margin:0 0 14px}
+.cloud-sync button{padding:8px}
+.cloud-sync small{flex:1 1 210px}
 @media(max-width:560px){.plan-fields,.review-compare{grid-template-columns:1fr}}
-</style><h2>코스피200 선물 모의투자</h2><div id="app"></div><script>
+</style><h2>코스피200 선물 모의투자</h2>
+<div class="cloud-sync">
+  <button id="cloud-connect" type="button" hidden>Google로 기기 연결</button>
+  <button id="cloud-disconnect" type="button" hidden>로그아웃</button>
+  <button id="cloud-recover" type="button" hidden>이 기기 기록 백업 후 계정 저장 열기</button>
+  <small id="cloud-status" role="status">이 브라우저에 자동 저장 중</small>
+</div><div id="app"></div><script>
 const I=1e8,N=81,F=.00003,K='kospi-game-v1',CHALLENGE_DAYS=3;let s=null,archive=[];const $=id=>document.getElementById(id),g=()=>Math.sqrt(-2*Math.log(Math.max(Math.random(),1e-9)))*Math.cos(2*Math.PI*Math.random()),won=v=>Math.round(v).toLocaleString('ko-KR')+'원',pct=v=>(v>=0?'+':'')+v.toFixed(2)+'%';
 let lossReviews = [], savedGames = [], visibleLoss = null;
+let writeAccountSave = null;
 const planLimit = 400;
 function gen(p,n){let a=[],d=0;for(let i=0;i<n;i++){if(i%13===0)d=g()*.00035;let o=p,c=Math.max(1,o*(1+d+g()*.0013));a.push({o,c,h:Math.max(o,c)*(1+Math.random()*.0006),l:Math.min(o,c)*(1-Math.random()*.0006)});p=c}return a}
 function fresh(mode, duration) {
@@ -52,7 +62,9 @@ function fresh(mode, duration) {
 }
 function save(game = s, scores = archive, reviews = lossReviews, saved = savedGames) {
   try {
-    localStorage.setItem(K, JSON.stringify({s: game, archive: scores, lossReviews: reviews, savedGames: saved}));
+    const payload = JSON.stringify({s: game, archive: scores, lossReviews: reviews, savedGames: saved});
+    if (writeAccountSave) return writeAccountSave(payload);
+    localStorage.setItem(K, payload);
     return true;
   } catch {
     return false;
@@ -530,8 +542,12 @@ function renderSavedGames() {
   </div></div>`;
 }
 
-function downloadSaveFile() {
-  const data = JSON.stringify({format: saveFileFormat, version: 1, s, archive, lossReviews, savedGames});
+function gameState() {
+  return {s, archive, lossReviews, savedGames};
+}
+
+function downloadSaveFile(state = gameState()) {
+  const data = JSON.stringify({format: saveFileFormat, version: 1, ...state});
   const url = URL.createObjectURL(new Blob([data], {type: 'application/json'}));
   const link = document.createElement('a');
   link.href = url;
@@ -542,15 +558,18 @@ function downloadSaveFile() {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function isValidSaveState(incoming) {
+  return incoming && (incoming.s === null || isSavedGame(incoming.s)) &&
+    Array.isArray(incoming.archive) && incoming.archive.every(isSavedScore) &&
+    (incoming.lossReviews === undefined || (Array.isArray(incoming.lossReviews) && incoming.lossReviews.every(isStoredLoss))) &&
+    (incoming.savedGames === undefined || (Array.isArray(incoming.savedGames) && incoming.savedGames.every(isSavedGame)));
+}
+
 async function loadSaveFile(file) {
   let incoming;
   try {
     incoming = JSON.parse(await file.text());
-    if (incoming?.format !== saveFileFormat || incoming.version !== 1 ||
-        (incoming.s !== null && !isSavedGame(incoming.s)) ||
-        !Array.isArray(incoming.archive) || !incoming.archive.every(isSavedScore) ||
-        (incoming.lossReviews !== undefined && (!Array.isArray(incoming.lossReviews) || !incoming.lossReviews.every(isStoredLoss))) ||
-        (incoming.savedGames !== undefined && (!Array.isArray(incoming.savedGames) || !incoming.savedGames.every(isSavedGame)))) throw new Error('Invalid save file');
+    if (incoming?.format !== saveFileFormat || incoming.version !== 1 || !isValidSaveState(incoming)) throw new Error('Invalid save file');
   } catch {
     $('save-message').textContent = '게임에서 내려받은 저장 파일을 선택해 주세요.';
     return;
@@ -595,7 +614,7 @@ function renderSaveControls() {
       <button type="button" id="open-save">저장 파일 불러오기</button>
       <input id="save-file" type="file" accept=".json,application/json" aria-label="저장 파일" hidden>
     </div>
-    <small>다른 브라우저나 기기에서 이어하려면 저장 파일을 옮겨 불러오세요.</small>
+    <small>저장 파일을 내려받아 별도로 보관할 수 있습니다.</small>
     <small id="save-message" role="status"></small>
   </div>`;
 }
@@ -603,7 +622,7 @@ function renderSaveControls() {
 function bindSaveControls() {
   const input = $('save-file');
   const download = $('download-save');
-  if (download) download.onclick = downloadSaveFile;
+  if (download) download.onclick = () => downloadSaveFile();
   $('open-save').onclick = () => input.click();
   input.onchange = () => {
     const file = input.files[0];
@@ -742,7 +761,7 @@ function render() {
       ${btn('reset', '새 게임')}
       ${s.duration === null && !s.done ? btn('finish', '게임 종료 및 성적 저장') : ''}
     </div>
-    <p><small>2026 가상 랜덤 시세 · 5배 복리 · 편도 0.003% 가정 · 실제 계약 단위 및 유지증거금 단순화. 동일 브라우저에 저장됩니다.</small></p>`;
+    <p><small>2026 가상 랜덤 시세 · 5배 복리 · 편도 0.003% 가정 · 실제 계약 단위 및 유지증거금 단순화.</small></p>`;
 
   const on = (id, action) => { if ($(id)) $(id).onclick = action; };
   on('buy', () => trade(1));
@@ -777,9 +796,14 @@ function restoreGame() {
   } catch {
     return;
   }
-  if (Array.isArray(stored?.archive)) archive = stored.archive;
-  if (Array.isArray(stored?.lossReviews)) lossReviews = stored.lossReviews.filter(isStoredLoss);
-  if (Array.isArray(stored?.savedGames)) savedGames = stored.savedGames.filter(isSavedGame);
+  applyGameState(stored);
+}
+
+function applyGameState(stored) {
+  archive = Array.isArray(stored?.archive) ? stored.archive : [];
+  lossReviews = Array.isArray(stored?.lossReviews) ? stored.lossReviews.filter(isStoredLoss) : [];
+  savedGames = Array.isArray(stored?.savedGames) ? stored.savedGames.filter(isSavedGame) : [];
+  visibleLoss = null;
   for (const item of savedGames) restoreLossHistory(item, lossReviews);
   s = stored?.s || null;
   if (s && !s.mode) {
@@ -794,7 +818,313 @@ function restoreGame() {
   restoreLossHistory(s, lossReviews);
 }
 
+window.kospiSyncGame = {
+  capture: () => JSON.stringify(gameState()),
+  validate(payload) { return isValidSaveState(JSON.parse(payload)); },
+  hasData(payload) {
+    const state = JSON.parse(payload);
+    return !!(state.s || state.archive.length || state.lossReviews.length || state.savedGames.length);
+  },
+  replace(payload) {
+    const state = JSON.parse(payload);
+    if (!isValidSaveState(state)) throw new Error('Invalid synced game');
+    applyGameState(state);
+    render();
+  },
+  openLocal() { restoreGame(); render(); },
+  watch(writer) { writeAccountSave = writer; },
+  lock(locked) { $('app').inert = locked; },
+  download(payload) { downloadSaveFile(JSON.parse(payload)); },
+};
+
 restoreGame();
 render();
 window.addEventListener('resize', () => { draw(); drawLossChart(); });
+</script><script type="module">
+export const firebaseConfig = {
+  apiKey: 'AIzaSyA-R2B9xA31f9mGN6moNomo-NYUKofdqcE',
+  authDomain: 'kospi200-game-sync.firebaseapp.com',
+  databaseURL: 'https://kospi200-game-sync-default-rtdb.asia-southeast1.firebasedatabase.app',
+  projectId: 'kospi200-game-sync',
+  storageBucket: 'kospi200-game-sync.firebasestorage.app',
+  messagingSenderId: '746398272873',
+  appId: '1:746398272873:web:e9e2d7a64bc95db79381f8',
+};
+
+const sessionKey = 'kospi-sync-account-v1';
+const cachePrefix = 'kospi-sync-save-v1/';
+const saveDelay = 350;
+
+export function connectGameSync(game, backend, view, storage = localStorage) {
+  let active = null;
+
+  function read(key) {
+    try { return storage.getItem(key); }
+    catch { return null; }
+  }
+
+  function remember(session, cache) {
+    try {
+      storage.setItem(session.key, JSON.stringify(cache));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function setRememberedAccount(uid) {
+    try {
+      if (uid) storage.setItem(sessionKey, uid);
+      else storage.removeItem(sessionKey);
+    } catch { /* The game can also be used when browser storage is blocked. */ }
+  }
+
+  function print(session) {
+    if (active !== session) return;
+    const { cache, conflict, error, online, started, connectedOnce } = session;
+    let message = '계정 저장을 확인하는 중입니다.';
+    if (cache && started) {
+      if (!online) message = '오프라인 · 이 브라우저에 저장합니다. 연결되면 자동으로 동기화합니다.';
+      else if (cache.operation) message = '계정에 저장 중입니다.';
+      else if (cache.revision) message = '계정에 저장됨 · 다른 기기에서도 같은 Google 계정으로 이어할 수 있습니다.';
+      else message = '계정 연결됨 · 게임을 시작하면 자동으로 동기화합니다.';
+    } else if (connectedOnce && !online) {
+      message = '계정 저장을 열려면 인터넷에 다시 연결해 주세요.';
+    }
+    if (conflict) message = '두 기기에서 진행이 달라졌습니다. 이 기기와 계정에 각각 저장했습니다.';
+    if (error) message = error;
+    view.show({ message, signedIn: true, conflict });
+  }
+
+  function schedule(session) {
+    clearTimeout(session.timer);
+    if (session !== active || !session.online || session.inFlight || session.conflict ||
+        session.remote === undefined || !session.cache?.operation) return;
+    session.timer = setTimeout(() => void upload(session), saveDelay);
+  }
+
+  function pending(session, payload) {
+    if (session.cache?.payload === payload) return true;
+    const next = { revision: session.cache?.revision ?? 0, payload, operation: crypto.randomUUID() };
+    if (!remember(session, next)) return false;
+    session.cache = next;
+    print(session);
+    schedule(session);
+    return true;
+  }
+
+  function clean(session, record, show) {
+    const next = { payload: record.payload, revision: record.revision, operation: null };
+    if (!game.validate(next.payload)) throw new Error('Invalid account save');
+    if (!remember(session, next) && session.cache?.operation) throw new Error('Cannot protect pending save');
+    session.cache = next;
+    if (show && game.capture() !== next.payload) game.replace(next.payload);
+  }
+
+  function reconcile(session) {
+    if (session !== active || session.remote === undefined || session.inFlight) return;
+    const record = session.remote;
+    const cache = session.cache;
+    try {
+      if (record && (!cache || (!cache.operation && record.revision > cache.revision))) {
+        clean(session, record, true);
+      } else if (record && cache?.operation === record.operation) {
+        clean(session, record, false);
+      } else if (!record && !cache) {
+        const payload = game.capture();
+        session.cache = { revision: 0, payload, operation: null };
+        if (game.hasData(payload)) {
+          if (!game.validate(payload)) throw new Error('Invalid local save');
+          session.cache = null;
+          if (!pending(session, payload)) throw new Error('Cannot save in this browser');
+        }
+      }
+      session.conflict = Boolean(session.cache?.operation && session.cache.revision !== (record?.revision ?? 0));
+      session.started = true;
+      session.error = '';
+      game.lock(false);
+      print(session);
+      schedule(session);
+    } catch {
+      session.error = '계정 저장을 열 수 없습니다. 로그아웃하면 이 브라우저의 게임을 열 수 있습니다.';
+      print(session);
+    }
+  }
+
+  async function upload(session) {
+    if (session !== active || !session.online || session.inFlight || session.conflict) return;
+    const sent = session.cache;
+    if (!sent?.operation) return;
+    session.inFlight = true;
+    try {
+      const result = await backend.update(session.uid, sent);
+      if (session !== active) return;
+      const record = result.record;
+      if (result.committed) {
+        if (session.cache.operation === sent.operation) {
+          clean(session, record, false);
+        } else {
+          const latest = { ...session.cache, revision: record.revision };
+          remember(session, latest);
+          session.cache = latest;
+        }
+      }
+      if ((record?.revision ?? 0) >= (session.remote?.revision ?? 0)) session.remote = record;
+      session.inFlight = false;
+      reconcile(session);
+    } catch {
+      session.inFlight = false;
+      if (session !== active) return;
+      session.error = '계정에 저장하지 못했습니다. 이 브라우저에 보관했고, 연결이 돌아오면 다시 시도합니다.';
+      print(session);
+    }
+  }
+
+  function stop() {
+    if (!active) return;
+    clearTimeout(active.timer);
+    active.unsubscribe?.();
+    active.offline?.();
+    active = null;
+  }
+
+  function changeAccount(user) {
+    if (user && active?.uid === user.uid) return;
+    stop();
+    game.watch(null);
+    game.openLocal();
+    setRememberedAccount(user?.uid);
+    if (!user) {
+      game.lock(false);
+      view.show({ message: '다른 기기에서도 이어하려면 같은 Google 계정으로 연결하세요.' });
+      return;
+    }
+    const key = cachePrefix + user.uid;
+    let cache = null;
+    try {
+      const existing = JSON.parse(read(key));
+      if (existing && Number.isSafeInteger(existing.revision) && existing.revision >= 0 &&
+          (existing.operation === null || typeof existing.operation === 'string') && game.validate(existing.payload)) cache = existing;
+    } catch { /* A missing browser cache can be restored from the account. */ }
+
+    const session = { uid: user.uid, key, cache, remote: undefined, online: false, started: Boolean(cache) };
+    active = session;
+    game.lock(!cache);
+    game.watch(payload => pending(session, payload));
+    if (cache && game.capture() !== cache.payload) game.replace(cache.payload);
+    print(session);
+    session.unsubscribe = backend.observe(user.uid, record => {
+      session.remote = record;
+      reconcile(session);
+    }, () => {
+      session.error = '계정에 연결할 수 없습니다. 인터넷 연결을 확인해 주세요.';
+      print(session);
+    });
+    session.offline = backend.connection(online => {
+      session.online = online;
+      session.connectedOnce ||= online;
+      if (online) session.error = '';
+      print(session);
+      schedule(session);
+    });
+  }
+
+  if (read(sessionKey)) game.lock(true);
+  backend.authState(changeAccount);
+  view.onConnect(async () => {
+    try { await backend.signIn(); }
+    catch (error) {
+      if (!active) {
+        const popup = error.code === 'auth/popup-blocked';
+        view.show({ message: popup ? '브라우저에서 로그인 팝업을 허용한 뒤 다시 연결해 주세요.' : 'Google 연결을 완료하지 못했습니다. 다시 시도해 주세요.' });
+      }
+    }
+  });
+  view.onDisconnect(async () => {
+    if (!active) return;
+    try { await backend.signOut(); }
+    catch {
+      active.error = '로그아웃하지 못했습니다. 다시 시도해 주세요.';
+      print(active);
+    }
+  });
+  view.onRecover(() => {
+    const session = active;
+    if (!session?.conflict || !session.remote) return;
+    try {
+      game.download(session.cache.payload);
+      clean(session, session.remote, true);
+      reconcile(session);
+    } catch {
+      session.error = '이 기기의 기록을 안전하게 보관할 수 없어 기존 게임을 유지했습니다.';
+      print(session);
+    }
+  });
+  view.onBackground?.(() => {
+    if (!active || active.remote === undefined) return;
+    clearTimeout(active.timer);
+    void upload(active);
+  });
+}
+
+async function install() {
+  const connect = document.getElementById('cloud-connect');
+  const disconnect = document.getElementById('cloud-disconnect');
+  const recover = document.getElementById('cloud-recover');
+  const status = document.getElementById('cloud-status');
+  const game = window.kospiSyncGame;
+  try {
+    try { if (localStorage.getItem(sessionKey)) game.lock(true); }
+    catch { /* Browser storage may be blocked. */ }
+    if (!firebaseConfig) {
+      game.lock(false);
+      return;
+    }
+    const [appSdk, authSdk, databaseSdk] = await Promise.all([
+      import('https://www.gstatic.com/firebasejs/12.19.0/firebase-app.js'),
+      import('https://www.gstatic.com/firebasejs/12.19.0/firebase-auth.js'),
+      import('https://www.gstatic.com/firebasejs/12.19.0/firebase-database.js'),
+    ]);
+    const app = appSdk.initializeApp(firebaseConfig);
+    const auth = authSdk.getAuth(app);
+    const database = databaseSdk.getDatabase(app);
+    const saveRef = uid => databaseSdk.ref(database, `gameSaves/${uid}`);
+    const provider = new authSdk.GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: 'select_account' });
+    connectGameSync(game, {
+      authState: callback => authSdk.onAuthStateChanged(auth, callback),
+      signIn: () => authSdk.signInWithPopup(auth, provider),
+      signOut: () => authSdk.signOut(auth),
+      observe: (uid, callback, error) => databaseSdk.onValue(saveRef(uid), snapshot => callback(snapshot.val()), error),
+      connection: callback => databaseSdk.onValue(databaseSdk.ref(database, '.info/connected'), snapshot => callback(snapshot.val() === true)),
+      async update(uid, state) {
+        const result = await databaseSdk.runTransaction(saveRef(uid), current => {
+          if ((current?.revision ?? 0) !== state.revision) return undefined;
+          return { revision: state.revision + 1, payload: state.payload, operation: state.operation };
+        }, { applyLocally: false });
+        return { committed: result.committed, record: result.snapshot.val() };
+      },
+    }, {
+      show({ message, signedIn = false, conflict = false }) {
+        status.textContent = message;
+        connect.hidden = signedIn;
+        disconnect.hidden = !signedIn;
+        recover.hidden = !conflict;
+      },
+      onConnect: handler => { connect.onclick = handler; },
+      onDisconnect: handler => { disconnect.onclick = handler; },
+      onRecover: handler => { recover.onclick = handler; },
+      onBackground(handler) {
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'hidden') handler();
+        });
+      },
+    });
+  } catch {
+    game.lock(false);
+    status.textContent = '기기 간 연결을 열지 못했습니다. 이 브라우저의 자동 저장은 사용할 수 있습니다.';
+  }
+}
+
+if (typeof window !== 'undefined') void install();
 </script></html>
