@@ -70,7 +70,7 @@ const hasMarket = key => key === undefined || Object.hasOwn(markets, key);
 const KIWOOM = 'kiwoom-2026';
 const kospiReferenceClose = {'2026-08-25': 1054.01, '2026-08-26': 1060.68, '2026-08-27': 1071.16};
 const kiwoomForeign = {
-  mgc: {from: '2026-01-22', through: '2026-03-27', initial: 3948, maintenance: 3589},
+  mgc: {from: '2026-01-22', through: '2026-12-31', initial: 3948, maintenance: 3589},
   mnq: {from: '2026-09-02', through: '2026-09-04', initial: 4348, maintenance: 3953},
 };
 function hasKiwoomTerms(market, date) {
@@ -843,15 +843,36 @@ function privateReplays(pack) {
   if (!pack || pack.year !== 2026) throw new Error('2026년 개인용 시세 파일을 선택하세요.');
   return Object.entries(markets).map(([market, product]) => {
     const item = pack.markets?.[market];
-    if (typeof item?.csv !== 'string' || item.csv.length > 1500000 || typeof item.name !== 'string' || !item.name.trim() || item.name.length > 150) {
+    if (!item || typeof item.name !== 'string' || !item.name.trim() || item.name.length > 150) {
       throw new Error(`${product.label}의 시세 파일을 확인하세요.`);
     }
-    const feed = parseReplay(item.csv, market, false);
+    const csv = Array.isArray(item.sessions) ? expandReplaySessions(item.sessions) : item.csv;
+    if (typeof csv !== 'string' || csv.length > 5000000) throw new Error(`${product.label}의 시세 파일을 확인하세요.`);
+    const feed = parseReplay(csv, market, false);
     if (feed.length < 4 || feed.some(day => !day.date.startsWith('2026-') || !day.bars.some(bar => bar.v > 0))) {
       throw new Error(`${product.label}의 전날과 챌린지 3거래일 시세·거래량이 필요합니다.`);
     }
     return {market, feed, name: item.name};
   });
+}
+
+function expandReplaySessions(sessions) {
+  const lines = ['trading_date,contract,timestamp,open,high,low,close,volume'];
+  if (sessions.length > 366) throw new Error('1년 이내의 거래일을 선택하세요.');
+  for (const session of sessions) {
+    if (!session || !replayDate.test(session.date) || typeof session.contract !== 'string' ||
+        !Array.isArray(session.bars) || !session.bars.length || session.bars.length > MAX_SESSION_BARS) {
+      throw new Error('시세 파일의 거래일 또는 월물을 확인하세요.');
+    }
+    for (const bar of session.bars) {
+      if (!Array.isArray(bar) || bar.length !== 6 || !bar.every(Number.isFinite) ||
+          !Number.isSafeInteger(bar[0]) || bar[0] % 300000 || Math.abs(bar[0]) > 8640000000000000) {
+        throw new Error('시세 파일의 5분봉을 확인하세요.');
+      }
+      lines.push(`${session.date},${session.contract},${new Date(bar[0]).toISOString().replace('.000Z', 'Z')},${bar.slice(1).join(',')}`);
+    }
+  }
+  return lines.join('\n');
 }
 
 function applyPrivateReplays(pack, checked = pack ? privateReplays(pack) : []) {
@@ -873,7 +894,7 @@ function bindPrivateReplayFile() {
     const file = input.files[0];
     if (!file || !replayOwner || !writeAccountSave) return;
     try {
-      if (file.size > 2000000) throw new Error('2MB 이하의 개인용 시세 파일을 선택하세요.');
+      if (file.size > 3800000) throw new Error('3.8MB 이하의 개인용 시세 파일을 선택하세요.');
       const pack = JSON.parse(await file.text());
       if (!replayOwner || $('private-replay-file') !== input) return;
       const checked = privateReplays(pack);
