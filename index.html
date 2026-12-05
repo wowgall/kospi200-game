@@ -70,7 +70,7 @@ const hasMarket = key => key === undefined || Object.hasOwn(markets, key);
 const KIWOOM = 'kiwoom-2026';
 const kospiReferenceClose = {'2026-08-25': 1054.01, '2026-08-26': 1060.68, '2026-08-27': 1071.16};
 const kiwoomForeign = {
-  mgc: {from: '2026-03-24', through: '2026-03-26', initial: 3948, maintenance: 3589},
+  mgc: {from: '2026-01-22', through: '2026-03-27', initial: 3948, maintenance: 3589},
   mnq: {from: '2026-09-02', through: '2026-09-04', initial: 4348, maintenance: 3953},
 };
 function hasKiwoomTerms(market, date) {
@@ -123,7 +123,7 @@ const MAX_SESSION_BARS = 288;
 const replayDate = /^\d{4}-\d{2}-\d{2}$/;
 const replayContracts = {
   kospi: /^(?:KOS\d{4}[HMUZ]|(?:KR4)?101[A-Z0-9]{3,10})$/,
-  mgc: /^MGC(?:[FGHJKMNQUVXZ]\d{1,4}|\d{4}[FGHJKMNQUVXZ])(?:-COMEX)?$/,
+  mgc: /^(?:MGC-CONT|MGC(?:[FGHJKMNQUVXZ]\d{1,4}|\d{4}[FGHJKMNQUVXZ])(?:-COMEX)?)$/,
   mnq: /^MNQ(?:[HMUZ]\d{1,4}|\d{4}[HMUZ])(?:-CME)?$/
 };
 let vixHistory = new Map();
@@ -410,12 +410,25 @@ function upcoming(game) {
   const canReplay = day => day && (!usesKiwoom(game) || hasKiwoomTerms(game.market, day.date));
   if (game.mode !== 'unlimited') return canReplay(feed[index + 1]) ? [index + 1] : [];
 
-  const candidates = [];
+  const eligible = [];
   for (let i = 1; i < feed.length; i++) {
-    if (i !== index && canReplay(feed[i])) candidates.push(i);
+    if (canReplay(feed[i])) eligible.push(i);
   }
+  const visited = new Set(game.replayRound ?? previousRoundDates(game));
+  const unplayed = eligible.filter(i => i !== index && !visited.has(feed[i].date));
+  const candidates = unplayed.length ? unplayed : eligible.filter(i => i !== index);
   const nonconsecutive = candidates.filter(i => i !== index + 1);
   return nonconsecutive.length ? nonconsecutive : candidates;
+}
+
+function previousRoundDates(game) {
+  const dates = new Set([game.replay.date]);
+  for (const row of game.results.slice(0, -1).reverse()) {
+    const date = row[4];
+    if (!date || dates.has(date)) break;
+    dates.add(date);
+  }
+  return [...dates];
 }
 
 function next() {
@@ -423,7 +436,12 @@ function next() {
   const candidates = upcoming(s);
   if (!candidates.length) return;
   const index = candidates[Math.floor(Math.random() * candidates.length)];
-  Object.assign(s, replaySession(replayFeeds.get(s.market), index));
+  const session = replaySession(replayFeeds.get(s.market), index);
+  if (s.mode === 'unlimited') {
+    const dates = s.replayRound ?? previousRoundDates(s);
+    s.replayRound = dates.includes(session.replay.date) ? [session.replay.date] : [...dates, session.replay.date];
+  }
+  Object.assign(s, session);
   s.day++;
   s.k = 0;
   s.start = s.cash;
@@ -724,6 +742,8 @@ function isSavedGame(game) {
       typeof game.ruined !== 'boolean' || game.peak <= 0 || game.open <= 0 ||
       (game.pos !== 0 && game.entry <= 0)) return false;
   if (game.pricingModel !== undefined && (!usesKiwoom(game) || !hasKiwoomTerms(game.market, game.replay?.date))) return false;
+  if (game.replayRound !== undefined && (!Array.isArray(game.replayRound) || game.replayRound.length > 366 ||
+      !game.replayRound.every(date => typeof date === 'string' && replayDate.test(date)))) return false;
   if (game.reviewId !== undefined && (typeof game.reviewId !== 'string' || !/^[a-z0-9-]{1,72}$/.test(game.reviewId) ||
       (game.entryBar !== null && (!Number.isInteger(game.entryBar) || game.entryBar < 0 || game.entryBar > game.k)))) return false;
   if ((game.planDraft !== undefined && !isPlan(game.planDraft)) ||
@@ -823,7 +843,7 @@ function privateReplays(pack) {
   if (!pack || pack.year !== 2026) throw new Error('2026년 개인용 시세 파일을 선택하세요.');
   return Object.entries(markets).map(([market, product]) => {
     const item = pack.markets?.[market];
-    if (typeof item?.csv !== 'string' || item.csv.length > 250000 || typeof item.name !== 'string' || !item.name.trim() || item.name.length > 150) {
+    if (typeof item?.csv !== 'string' || item.csv.length > 1500000 || typeof item.name !== 'string' || !item.name.trim() || item.name.length > 150) {
       throw new Error(`${product.label}의 시세 파일을 확인하세요.`);
     }
     const feed = parseReplay(item.csv, market, false);
@@ -853,7 +873,7 @@ function bindPrivateReplayFile() {
     const file = input.files[0];
     if (!file || !replayOwner || !writeAccountSave) return;
     try {
-      if (file.size > 1000000) throw new Error('1MB 이하의 개인용 시세 파일을 선택하세요.');
+      if (file.size > 2000000) throw new Error('2MB 이하의 개인용 시세 파일을 선택하세요.');
       const pack = JSON.parse(await file.text());
       if (!replayOwner || $('private-replay-file') !== input) return;
       const checked = privateReplays(pack);
@@ -1113,6 +1133,7 @@ function render() {
   const {initial, maintenance} = byContract ? marginTerms(s) : {};
   const marginText = amount => kiwoom && forex ? `$${(amount / USD_KRW).toLocaleString('en-US')} (${won(amount)})` : won(amount);
   const forexText = `환율 1달러 ${USD_KRW.toLocaleString('ko-KR')}원 고정`;
+  const referenceMargin = kiwoom && s.market === 'mgc' && (s.replay.date < '2026-03-24' || s.replay.date > '2026-03-26');
   const termsText = kiwoom
     ? forex ? `키움증권 표준 편도 수수료 계약당 $2 · 증권사 반대매매 $4 · ${forexText} · 5분봉 종가에서 위험도 80% 기준 확인`
       : '키움증권 표준 편도 수수료 0.003% · 증권사 반대매매 0.03% · 증거금은 전일 코스피200 현물 종가 기준'
@@ -1149,7 +1170,7 @@ function render() {
     <p>${day} · ${status} · ${saved ? '자동 저장됨' : '저장 실패'}</p>
     <h3>${market.label}</h3>
     <div class="game-actions">${btn('reset', '거래 종목 선택 · 새 게임')}</div>
-    ${hasReplay ? `<p>${s.replay.date} · ${s.replay.contract} · ${s.market === 'kospi' ? '한국' : '미국 시카고'} 현지 시각</p>` : '<p>이전 가상 시세 게임 · 자산과 매매 기록, 복기를 열람할 수 있습니다.</p>'}
+    ${hasReplay ? `<p>${s.replay.date} · ${s.replay.contract === 'MGC-CONT' ? 'MGC 연속 시세 (월물 미표기)' : s.replay.contract} · ${s.market === 'kospi' ? '한국' : '미국 시카고'} 현지 시각</p>` : '<p>이전 가상 시세 게임 · 자산과 매매 기록, 복기를 열람할 수 있습니다.</p>'}
     ${renderVix(s)}
     ${renderSaveControls()}
     ${savedGames.length ? btn('saved-games', '저장된 게임 보기') : ''}
@@ -1170,6 +1191,7 @@ function render() {
     <canvas id="chart" role="img" aria-label="전날과 오늘의 5분봉 시세, 이동평균선 및 제공되는 거래량"></canvas>
     <p>포지션: ${position}${s.pos ? ` · 진입가 ${s.entry.toFixed(2)} · ${byContract ? `${contracts}계약` : won(s.size)}` : ''}</p>
     ${byContract ? `<p><small>계약당 명목가치 ${won(notional)} · ${kiwoom ? '키움 위탁증거금' : '모의 진입증거금'} ${marginText(initial)} · 유지증거금 ${marginText(maintenance)}${contracts ? ` · 유지증거금 대비 자산 ${won(eq() - contracts * maintenance)}` : ''}${!advanceDisabled ? ` · ${s.pos ? '추가 ' : ''}주문 가능 ${contractCapacity}계약` : ''}${contracts && eq() > 0 ? ` · 계좌 실효 배율 ${(contracts * notional / eq()).toFixed(1)}배` : ''}</small></p>` : ''}
+    ${referenceMargin ? '<p><small>증거금은 키움증권 2026년 3월 24일 공지 금액을 고정 적용합니다.</small></p>' : ''}
     ${showForcedClose ? `<aside class="tile market-alert" data-alert role="status"><strong>${lastAction === '증거금 소진' ? marginCloseText : '장 마감으로 전량 강제청산'}</strong><small>${lastDay}일차 ${lastTime}${lastLoss?.entry != null ? ` · 진입가 ${lastLoss.entry.toFixed(2)} · 청산가 ${lastLoss.exit.toFixed(2)}` : ''} · ${lastLoss ? '순손익 ' + won(lastLoss.net) : '청산 손익 ' + won(lastPnl)}</small></aside>` : ''}
     <p id="latest-rule" class="next-rule" hidden></p>
     ${!advanceDisabled && !s.ruined ? renderPlanEntry() : ''}
