@@ -2,6 +2,7 @@
 .start-panel{max-width:480px}
 .start-panel fieldset{min-inline-size:0;margin:0 0 14px;padding:0;border:0}
 .start-panel legend{font-size:18px;font-weight:700;margin-bottom:10px}
+.market-select{display:block;margin:6px 0 16px;padding:8px;max-width:100%;background:#101722;color:inherit;border:1px solid #526078;border-radius:6px;font:inherit}
 .mode-option{display:flex;align-items:center;gap:8px;min-height:42px;cursor:pointer}
 .duration-option{display:grid;gap:5px;margin:4px 0 10px 24px}
 .duration-option[hidden]{display:none}
@@ -43,7 +44,7 @@
 .chart-session{display:block;margin:8px 0 2px}
 #chart{display:block}
 @media(max-width:560px){.plan-fields,.review-compare{grid-template-columns:1fr}}
-</style><h2>코스피200 선물 모의투자</h2>
+</style><h2>선물 모의투자</h2>
 <div class="cloud-sync">
   <button id="cloud-connect" type="button" hidden>Google로 기기 연결</button>
   <button id="cloud-disconnect" type="button" hidden>로그아웃</button>
@@ -55,10 +56,22 @@ let lossReviews = [], savedGames = [], visibleLoss = null;
 let writeAccountSave = null;
 const planLimit = 400;
 const MA_HISTORY = 19;
+const USD_KRW = 1320;
+const markets = {
+  kospi: {label: '코스피200', base: 400, tick: .05},
+  mgc: {label: '마이크로 골드 (MGC)', base: 3800, tick: .10, multiplier: 10, margin: 2067},
+  mnq: {label: '마이크로 나스닥100 (MNQ)', base: 26000, tick: .25, multiplier: 2, margin: 2633},
+};
+const marketOf = game => markets[game.market ?? 'kospi'];
+const hasMarket = key => key === undefined || Object.hasOwn(markets, key);
+const contractValue = (market, price) => price * market.multiplier * USD_KRW;
+const marginCost = market => market.margin * USD_KRW;
+const contractsHeld = market => s.pos ? Math.round(s.size / contractValue(market, s.entry)) : 0;
+const affordableContracts = (market, equity, price) => Math.max(0, Math.floor(equity / (marginCost(market) + contractValue(market, price) * F)));
 const chartViews = {both: '전날과 오늘', prior: '전날만', today: '오늘만'};
 let chartView = 'both';
 
-function generateBars(open, count) {
+function generateBars(open, count, tick) {
   const style = ['trend', 'range', 'reversal', 'breakout'][Math.floor(Math.random() * 4)];
   const direction = Math.random() < .5 ? -1 : 1;
   const turningPoint = .24 + Math.random() * .48;
@@ -66,7 +79,13 @@ function generateBars(open, count) {
   const baseVolatility = .00065 + Math.random() * .0011;
   const bars = [];
   let price = open;
+  let localDrift = 0;
+  let phaseEnd = 0;
   for (let i = 0; i < count; i++) {
+    if (i === phaseEnd) {
+      phaseEnd += 6 + Math.floor(Math.random() * 15);
+      localDrift = g() * .00034;
+    }
     const progress = i / count;
     const beforeTurn = progress < turningPoint;
     const reversion = Math.log(open / price) * .035;
@@ -75,30 +94,33 @@ function generateBars(open, count) {
     if (style === 'reversal' && !beforeTurn) drift = -trend * 1.35;
     if (style === 'breakout' && beforeTurn) drift = reversion;
     const volatility = baseVolatility * (progress < .15 || progress > .82 ? 1.24 : .87);
-    const shock = Math.random() < .055 ? g() * volatility * 2 : 0;
-    const close = Math.max(1, price * Math.exp(drift + g() * volatility + shock));
+    const shock = Math.random() < .065 ? g() * volatility * 2.7 : 0;
+    const close = Math.max(tick, Math.round(price * Math.exp(drift + localDrift + g() * volatility + shock) / tick) * tick);
     const wick = volatility * .65;
-    bars.push({o: price, c: close, h: Math.max(price, close) * (1 + Math.random() * wick),
-      l: Math.min(price, close) * (1 - Math.random() * wick)});
+    const high = Math.ceil(Math.max(price, close) * (1 + Math.random() * wick) / tick) * tick;
+    const low = Math.max(tick, Math.floor(Math.min(price, close) * (1 - Math.random() * wick) / tick) * tick);
+    bars.push({o: price, c: close, h: high, l: low});
     price = close;
   }
   return bars;
 }
 
-function generateSession(previousClose) {
-  const gapVolatility = Math.random() < .3 ? .010 : .0035;
-  const gap = Math.max(-.024, Math.min(.024, g() * gapVolatility));
-  const open = Math.max(1, previousClose * (1 + gap));
-  return {open, bars: generateBars(open, N)};
+function generateSession(previousClose, market) {
+  const direction = Math.random() < .5 ? -1 : 1;
+  const magnitude = Math.random() < .25 ? .012 + Math.random() * .012 : .004 + Math.random() * .008;
+  const {tick} = market;
+  const open = Math.max(tick, Math.round(previousClose * (1 + direction * magnitude) / tick) * tick);
+  return {open, bars: generateBars(open, N, tick)};
 }
 
-function fresh(mode, duration) {
-  const setup = generateSession(400).bars;
+function fresh(mode, duration, market = 'kospi') {
+  const product = markets[market];
+  const setup = generateBars(product.base, MA_HISTORY, product.tick);
   const priorWarmup = setup.slice(-MA_HISTORY);
-  const {bars: prior} = generateSession(setup.at(-1).c);
-  const session = generateSession(prior.at(-1).c);
+  const {bars: prior} = generateSession(setup.at(-1).c, product);
+  const session = generateSession(prior.at(-1).c, product);
   const game = {
-    mode, duration, day: 1, k: 0, cash: I, pos: 0, entry: 0, size: 0, allocation: 0,
+    market, mode, duration, day: 1, k: 0, cash: I, pos: 0, entry: 0, size: 0, allocation: 0,
     prior, priorWarmup, ...session, start: I, results: [], logs: [], bench: I,
     fees: 0, peak: I, mdd: 0, done: false, ruined: false, wins: 0, trades: 0, entryFee: 0,
     reviewId: Date.now().toString(36) + '-' + Math.random().toString(36).slice(2), entryBar: null,
@@ -125,21 +147,36 @@ function usedAllocation() {
 }
 
 function orderSize(share) {
+  const market = marketOf(s);
+  if (market.margin) {
+    const existing = contractsHeld(market);
+    const remaining = affordableContracts(market, eq() - existing * marginCost(market), price());
+    const desired = Math.floor(affordableContracts(market, eq(), price()) * share);
+    return Math.min(remaining, desired) * contractValue(market, price());
+  }
   const limit = eq() * 5;
   const exposure = s.pos ? s.size * price() / s.entry : 0;
   return Math.max(0, Math.min(limit - exposure, limit * Math.min(share, 1 - usedAllocation())));
 }
 
 function canTrade(direction, share) {
-  return !s.done && !s.ruined && s.k < N && (s.pos === -direction || orderSize(share) > 0);
+  if (s.done || s.ruined || s.k >= N) return false;
+  const market = marketOf(s);
+  if (s.pos === -direction) return share === 1 || !market.margin || contractsHeld(market) >= 2;
+  return orderSize(share) > 0;
 }
 
 function close(action, share = 1) {
   if (!s.pos) return;
-  const entryFee = s.entryFee * share;
-  const amount = s.size * share * price() / s.entry;
+  const market = marketOf(s);
+  const contracts = market.margin ? contractsHeld(market) : 0;
+  const closed = Math.floor(contracts * share);
+  const fraction = contracts ? closed / contracts : share;
+  if (!fraction) return;
+  const entryFee = s.entryFee * fraction;
+  const amount = s.size * fraction * price() / s.entry;
   const fee = amount * F;
-  const realized = pnl() * share - fee;
+  const realized = pnl() * fraction - fee;
   s.cash += realized;
   s.fees += fee;
   s.trades++;
@@ -148,8 +185,8 @@ function close(action, share = 1) {
   (s.positionActions ??= []).push({type: 'close', when: time(), action, price: price(), amount, share});
   rememberLoss(action, net, entryFee + fee);
   log(action, realized);
-  s.allocation = usedAllocation() * (1 - share);
-  s.size *= 1 - share;
+  s.allocation = usedAllocation() * (1 - fraction);
+  s.size *= 1 - fraction;
   s.entryFee -= entryFee;
   if (share === 1) {
     s.pos = 0;
@@ -196,15 +233,25 @@ function advance(n) {
   for (let i = 0; i < n && s.k < N; i++) {
     s.k++;
     risk();
-    if (s.pos && eq() <= 0) {
+    const market = marketOf(s);
+    const required = market.margin ? contractsHeld(market) * marginCost(market) : 0;
+    if (s.pos && (eq() <= 0 || eq() < required)) {
       close('증거금 소진');
-      s.ruined = true;
+      s.ruined = s.cash <= 0;
     }
   }
   if (s.k === N) {
     close('장 마감 강제청산');
     const r = price() / s.open - 1;
-    s.bench *= Math.max(0, 1 + 5 * r - 5 * F * (2 + r));
+    const market = marketOf(s);
+    if (market.margin) {
+      const count = affordableContracts(market, s.bench, s.open);
+      const entry = count * contractValue(market, s.open);
+      const available = s.bench - entry * F;
+      const stopped = s.bars.find(bar => available + count * contractValue(market, bar.c - s.open) < count * marginCost(market));
+      const exit = count * contractValue(market, stopped?.c ?? price());
+      s.bench = Math.max(0, available + exit - entry - exit * F);
+    } else s.bench *= Math.max(0, 1 + 5 * r - 5 * F * (2 + r));
     s.results.push([s.day, r * 100, s.start ? (s.cash / s.start - 1) * 100 : 0, s.cash]);
     if (s.duration !== null && s.day >= s.duration) finishGame('완료');
   }
@@ -222,7 +269,7 @@ function finishGame(status) {
   close(status === '중도 종료' ? status : '게임 종료 청산');
   s.done = true;
   archive.unshift({
-    date: new Date().toLocaleString('ko-KR'), mode: s.mode, duration: s.duration,
+    date: new Date().toLocaleString('ko-KR'), market: s.market, mode: s.mode, duration: s.duration,
     day: s.day, status, r: (eq() / I - 1) * 100, mdd: s.mdd,
     win: s.trades ? s.wins / s.trades * 100 : 0
   });
@@ -230,7 +277,7 @@ function finishGame(status) {
 
 function next() {
   if (s.k !== N || s.done) return;
-  const session = generateSession(price());
+  const session = generateSession(price(), marketOf(s));
   s.priorWarmup = s.prior.slice(-MA_HISTORY);
   s.prior = s.bars;
   s.open = session.open;
@@ -335,7 +382,7 @@ function rememberLoss(reason, net, fees) {
   const openedPrice = start ? s.bars[start - 1].c : s.open;
   const prices = [openedPrice, ...s.bars.slice(start, s.k).map(bar => bar.c)].map(value => Number(value.toFixed(4)));
   lossReviews.unshift({
-    id: `${s.reviewId}-${s.trades}`, day: s.day, start: time(start), end: time(),
+    id: `${s.reviewId}-${s.trades}`, market: s.market, day: s.day, start: time(start), end: time(),
     side: s.pos, reason, net, fees, entry: s.entry, exit: price(), prices,
     created: Date.now(), note: '', noteAt: 0, actions: [...s.positionActions]
   });
@@ -383,7 +430,7 @@ function restoreLossHistory(game, reviews) {
 }
 
 function isStoredLoss(review) {
-  if (!review || typeof review.id !== 'string' || !/^[a-z0-9-]{1,96}$/.test(review.id) ||
+  if (!review || !hasMarket(review.market) || typeof review.id !== 'string' || !/^[a-z0-9-]{1,96}$/.test(review.id) ||
       !isDay(review.day) || typeof review.start !== 'string' || typeof review.end !== 'string' ||
       !timeText.test(review.start) || !timeText.test(review.end) || ![-1, 1].includes(review.side) ||
       !tradeActions.has(review.reason) || openingSides.has(review.reason) ||
@@ -403,7 +450,7 @@ function renderLossReview() {
   if (!lossReviews.length) return heading + '<p><small>수수료를 포함해 손실로 청산한 매매가 여기에 표시됩니다.</small></p>';
   return `${heading}<div class="loss-list" id="loss-list">${lossReviews.map((r, index) => {
     const date = r.created ? new Date(r.created).toLocaleDateString('ko-KR') + ' · ' : '';
-    return `<button type="button" data-loss="${index}"><span>${date}${r.day}일차 ${r.start}–${r.end} · ${r.side === 1 ? '매수' : '공매도'} · ${r.reason}</span><span class="loss-value">${won(r.net)}</span></button>`;
+    return `<button type="button" data-loss="${index}"><span>${date}${marketOf(r).label} · ${r.day}일차 ${r.start}–${r.end} · ${r.side === 1 ? '매수' : '공매도'} · ${r.reason}</span><span class="loss-value">${won(r.net)}</span></button>`;
   }).join('')}</div><div id="loss-detail" class="tile loss-detail" hidden></div>`;
 }
 
@@ -529,7 +576,7 @@ const isMode = (mode, duration) => (
 );
 
 function isSavedGame(game) {
-  if (!game || !isMode(game.mode, game.duration) || !isDay(game.day) ||
+  if (!game || !hasMarket(game.market) || !isMode(game.mode, game.duration) || !isDay(game.day) ||
       !Number.isInteger(game.k) || game.k < 0 || game.k > N ||
       ![-1, 0, 1].includes(game.pos) || typeof game.done !== 'boolean' ||
       typeof game.ruined !== 'boolean' || game.peak <= 0 || game.open <= 0 ||
@@ -553,7 +600,7 @@ function isSavedGame(game) {
 }
 
 function isSavedScore(score) {
-  return score && typeof score.date === 'string' && score.date.length <= 120 &&
+  return score && hasMarket(score.market) && typeof score.date === 'string' && score.date.length <= 120 &&
     ['완료', '중도 종료'].includes(score.status) && [score.r, score.mdd, score.win].every(Number.isFinite) &&
     (score.mode === undefined || (isMode(score.mode, score.duration) && isDay(score.day)));
 }
@@ -583,7 +630,7 @@ function savedGameLabel(game) {
   const mark = game.k ? game.bars[game.k - 1].c : game.open;
   const asset = game.cash + (game.pos ? game.pos * game.size * (mark / game.entry - 1) : 0);
   const phase = game.done ? '종료' : game.k === N ? '장 마감' : time(game.k);
-  return `${modeLabel(game.mode, game.duration)} · ${game.day}일차 ${phase} · ${won(asset)}`;
+  return `${marketOf(game).label} · ${modeLabel(game.mode, game.duration)} · ${game.day}일차 ${phase} · ${won(asset)}`;
 }
 
 function renderSavedGames() {
@@ -631,7 +678,7 @@ async function loadSaveFile(file) {
 
   const fileHasGame = incoming.s !== null;
   const game = incoming.s ?? s;
-  const scoreKey = r => JSON.stringify([r.date, r.mode, r.duration, r.day, r.status, r.r, r.mdd, r.win]);
+  const scoreKey = r => JSON.stringify([r.date, r.market ?? 'kospi', r.mode, r.duration, r.day, r.status, r.r, r.mdd, r.win]);
   const scores = [...new Map([...incoming.archive, ...archive].map(record => [scoreKey(record), record])).values()];
   const merged = new Map(lossReviews.map(review => [review.id, review]));
   for (const review of incoming.lossReviews ?? []) {
@@ -689,7 +736,7 @@ function renderArchive() {
   const rows = archive.map(r => {
     const mode = r.mode ? ` · ${modeLabel(r.mode, r.duration)} · ${r.day}일차` : '';
     const date = textHtml(r.date);
-    return `<tr><td>${date}${mode} ${r.status}</td><td>${pct(r.r)}</td><td>MDD ${r.mdd.toFixed(2)}%</td><td>승률 ${r.win.toFixed(1)}%</td></tr>`;
+    return `<tr><td>${marketOf(r).label} · ${date}${mode} ${r.status}</td><td>${pct(r.r)}</td><td>MDD ${r.mdd.toFixed(2)}%</td><td>승률 ${r.win.toFixed(1)}%</td></tr>`;
   });
   return `<h3>이전 게임 기록</h3><table>${rows.join('')}</table>`;
 }
@@ -699,6 +746,10 @@ function renderStart() {
     ${renderSavedGames()}
     <p id="latest-rule" class="next-rule" hidden></p>
     <form id="start-form" class="tile start-panel">
+      <label for="market-select">거래 종목</label>
+      <select id="market-select" class="market-select">
+        ${Object.entries(markets).map(([key, market]) => `<option value="${key}">${market.label}</option>`).join('')}
+      </select>
       <fieldset>
         <legend>거래일 설정</legend>
         <label class="mode-option"><input type="radio" name="mode" value="challenge" checked> 3일 챌린지</label>
@@ -734,7 +785,7 @@ function renderStart() {
       duration = customDays.valueAsNumber;
       if (!Number.isSafeInteger(duration) || duration < 1) return;
     }
-    fresh(mode, duration);
+    fresh(mode, duration, $('market-select').value || 'kospi');
   };
   if ($('cancel-start')) $('cancel-start').onclick = render;
   const list = $('saved-game-list');
@@ -753,6 +804,11 @@ function render() {
     return;
   }
   const saved = save();
+  const market = marketOf(s);
+  const contracts = market.margin ? contractsHeld(market) : 0;
+  const notional = market.margin ? contractValue(market, price()) : 0;
+  const margin = market.margin ? marginCost(market) : 0;
+  const dollars = value => '$' + value.toLocaleString('en-US');
   const a = s.prior.concat(s.bars.slice(0, s.k));
   const i = a.length - 1;
   const previousClose = s.prior.at(-1).c;
@@ -771,12 +827,13 @@ function render() {
 
   $('app').innerHTML = `
     <p>${day} · ${status} · ${saved ? '자동 저장됨' : '저장 실패'}</p>
+    <h3>${market.label}</h3>
     ${renderSaveControls()}
     ${savedGames.length ? btn('saved-games', '저장된 게임 보기') : ''}
     <div class="grid">
       ${tile('평가자산', won(eq()))}
       ${tile('누적 수익률', pct((eq() / I - 1) * 100))}
-      ${tile('현재가', price().toFixed(2))}
+      ${tile('현재가', (s.market === 'mgc' ? '$' : '') + price().toFixed(2))}
       ${tile('미실현 손익', won(pnl()))}
     </div>
     <div class="chart-toolbar">
@@ -787,7 +844,8 @@ function render() {
     </div>
     <small class="chart-session">${priorLabel} ${time(N - s.prior.length)}–${time(N)} · ${s.prior.length}봉 · 전날 종가 ${previousClose.toFixed(2)} · 오늘 시초가 ${s.open.toFixed(2)} (${pct(openingGap)})</small>
     <canvas id="chart" role="img" aria-label="전날과 오늘의 5분봉 시세와 이동평균선"></canvas>
-    <p>포지션: ${position} · 진입가 ${s.entry.toFixed(2)} · ${won(s.size)}</p>
+    <p>포지션: ${position} · 진입가 ${s.entry.toFixed(2)} · ${market.margin ? `${contracts}계약 · 사용 증거금 ${won(contracts * margin)}` : won(s.size)}</p>
+    ${market.margin ? `<p><small>계약당 명목가치 ${won(notional)} · 증거금 참고값 ${dollars(market.margin)} · 계약당 환산 배율 ${(notional / margin).toFixed(1)}배${contracts && eq() > 0 ? ` · 계좌 실효 배율 ${(contracts * notional / eq()).toFixed(1)}배` : ''}</small></p>` : ''}
     <p id="latest-rule" class="next-rule" hidden></p>
     ${!advanceDisabled && !s.ruined ? renderPlanEntry() : ''}
     <section>
@@ -799,7 +857,7 @@ function render() {
       ${btn('buy-half', s.pos === -1 ? '▲ 1/2 매수 청산' : '▲ 1/2 매수', !canTrade(1, .5))}
       ${btn('sell-half', s.pos === 1 ? '▼ 1/2 매도 청산' : '▼ 1/2 매도', !canTrade(-1, .5))}
     </section>
-    <small>1/2 주문은 최대 주문 금액의 절반까지 진입합니다. 반대 방향이면 보유 수량의 절반을 청산합니다.</small>
+    <small>${market.margin ? '1/2 주문은 계약 수를 절반으로 나눠 소수점 아래를 버립니다. 1계약은 전량 청산으로 닫습니다.' : '1/2 주문은 최대 주문 금액의 절반까지 진입합니다. 반대 방향이면 보유 수량의 절반을 청산합니다.'}</small>
     <section>
       ${btn('five', '5분 진행', advanceDisabled)}
       ${btn('thirty', '30분 진행', advanceDisabled)}
@@ -825,7 +883,7 @@ function render() {
       ${btn('reset', '새 게임')}
       ${s.duration === null && !s.done ? btn('finish', '게임 종료 및 성적 저장') : ''}
     </div>
-    <p><small>2026 가상 랜덤 시세 · 5배 복리 · 편도 0.003% 가정 · 실제 계약 단위 및 유지증거금 단순화.</small></p>`;
+    <p><small>가상 랜덤 시세 · 게임 거래 시간 08:45–15:30 · 편도 0.003% 모의 수수료 · ${market.margin ? `환율 1달러 ${USD_KRW.toLocaleString('ko-KR')}원 고정 · CME 공개 증거금 참고값으로 진입과 강제 청산 계산` : '5배 복리 · 코스피200 주문 단위 단순화'}</small></p>`;
 
   const on = (id, action) => { if ($(id)) $(id).onclick = action; };
   for (const view of Object.keys(chartViews)) {
