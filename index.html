@@ -205,9 +205,13 @@ const sessionClock = Object.fromEntries(Object.keys(markets).map(market => [mark
 const replayClock = (market, at) => sessionClock[market].format(at);
 const sessionSize = game => game.bars.length;
 
-function replaySession(today, prior) {
+function replaySession(feed, index) {
+  const today = feed[index];
+  const prior = feed[index - 1];
+  const preceding = feed[index - 2];
   return {
     open: today.bars[0].o, bars: today.bars, prior: prior.bars,
+    priorWarmup: preceding?.contract === prior.contract ? preceding.bars.slice(-MA_HISTORY) : undefined,
     replay: {date: today.date, contract: today.contract, priorDate: prior.date, priorContract: prior.contract}
   };
 }
@@ -222,17 +226,14 @@ function fresh(mode, duration, market = 'kospi') {
     consecutive = hasKiwoomTerms(market, feed[index].date) ? consecutive + 1 : 0;
     if (consecutive) runs.push({index, consecutive});
   }
-  const longestRun = runs.reduce((longest, run) => Math.max(longest, run.consecutive), 0);
-  const requiredDays = duration ?? Math.max(1, Math.min(4, longestRun));
+  const requiredDays = duration ?? 1;
   const starts = runs.filter(run => run.consecutive >= requiredDays);
   if (!starts.length) return false;
   const firstDay = starts[Math.floor(Math.random() * starts.length)].index;
-  const session = replaySession(feed[firstDay], feed[firstDay - 1]);
-  const preceding = feed[firstDay - 2];
-  const priorWarmup = preceding?.contract === session.replay.priorContract ? preceding.bars.slice(-MA_HISTORY) : undefined;
+  const session = replaySession(feed, firstDay);
   const game = {
     market, mode, duration, pricingModel: KIWOOM, day: 1, k: 0, cash: I, pos: 0, entry: 0, size: 0, allocation: 0,
-    priorWarmup, ...session, start: I, results: [], logs: [], bench: I,
+    ...session, start: I, results: [], logs: [], bench: I,
     fees: 0, peak: I, mdd: 0, done: false, ruined: false, wins: 0, trades: 0, entryFee: 0,
     reviewId: Date.now().toString(36) + '-' + Math.random().toString(36).slice(2), entryBar: null,
     planDraft: {reason: '', exit: ''}, positionActions: []
@@ -398,24 +399,31 @@ function finishGame(status) {
 }
 
 function upcoming(game) {
-  if (!game.replay) return null;
+  if (!game.replay) return [];
   const feed = replayFeeds.get(game.market);
   const index = feed?.findIndex(day => day.date === game.replay.date && day.contract === game.replay.contract) ?? -1;
-  if (index < 0 || !feed[index + 1]) return null;
-  if (usesKiwoom(game) && !hasKiwoomTerms(game.market, feed[index + 1].date)) return null;
+  if (index < 0) return [];
   const currentBars = feed[index].bars;
   const sameSession = currentBars.length === game.bars.length && currentBars.every((bar, i) =>
     ['at', 'o', 'h', 'l', 'c', 'v'].every(key => bar[key] === game.bars[i][key]));
-  return sameSession ? feed[index + 1] : null;
+  if (!sameSession) return [];
+  const canReplay = day => day && (!usesKiwoom(game) || hasKiwoomTerms(game.market, day.date));
+  if (game.mode !== 'unlimited') return canReplay(feed[index + 1]) ? [index + 1] : [];
+
+  const candidates = [];
+  for (let i = 1; i < feed.length; i++) {
+    if (i !== index && canReplay(feed[i])) candidates.push(i);
+  }
+  const nonconsecutive = candidates.filter(i => i !== index + 1);
+  return nonconsecutive.length ? nonconsecutive : candidates;
 }
 
 function next() {
   if (s.k !== sessionSize(s) || s.done) return;
-  const today = upcoming(s);
-  if (!today) return;
-  const prior = {bars: s.bars, date: s.replay.date, contract: s.replay.contract};
-  s.priorWarmup = s.replay.priorContract === s.replay.contract ? s.prior.slice(-MA_HISTORY) : undefined;
-  Object.assign(s, replaySession(today, prior));
+  const candidates = upcoming(s);
+  if (!candidates.length) return;
+  const index = candidates[Math.floor(Math.random() * candidates.length)];
+  Object.assign(s, replaySession(replayFeeds.get(s.market), index));
   s.day++;
   s.k = 0;
   s.start = s.cash;
@@ -427,7 +435,7 @@ function continueUnlimited() {
   s.mode = 'unlimited';
   s.duration = null;
   s.done = false;
-  if (s.k === sessionSize(s) && upcoming(s)) next();
+  if (s.k === sessionSize(s) && upcoming(s).length) next();
   else render();
 }
 
@@ -1120,7 +1128,8 @@ function render() {
   const priorStart = hasReplay ? replayClock(s.market, s.prior[0].at) : time(N - s.prior.length);
   const priorEnd = hasReplay ? replayClock(s.market, s.prior.at(-1).at + 300000) : time(N);
   const closed = s.k === sessionSize(s);
-  const nextAvailable = hasReplay && closed && !s.done && upcoming(s);
+  const randomDays = s.mode === 'unlimited';
+  const nextAvailable = hasReplay && closed && !s.done && upcoming(s).length > 0;
   const advanceDisabled = !hasReplay || s.done || closed;
   const tile = (label, value) => `<div class="tile"><small>${label}</small><strong>${value}</strong></div>`;
   const btn = (id, label, disabled = false) => `<button id="${id}"${disabled ? ' disabled' : ''}>${label}</button>`;
@@ -1179,8 +1188,8 @@ function render() {
       ${btn('thirty', '6봉 진행', advanceDisabled)}
       ${btn('end', '장 마감', advanceDisabled)}
     </section>
-    ${hasReplay && closed && !s.done ? btn('next', '다음 거래일 →', !nextAvailable) : ''}
-    ${hasReplay && closed && !s.done && !nextAvailable ? privateReplayOwnerHash ? '<p>등록된 실제 시세의 마지막 거래일입니다.</p>' : `<p>다음 거래일이 포함된 같은 종목의 시세 파일을 불러오면 이어서 진행합니다.</p>${renderReplayInput()}<small id="game-choice-status" role="status"></small>` : ''}
+    ${hasReplay && closed && !s.done ? btn('next', randomDays ? '무작위 거래일 시작 →' : '다음 거래일 →', !nextAvailable) : ''}
+    ${hasReplay && closed && !s.done && !nextAvailable ? privateReplayOwnerHash ? `<p>${randomDays ? '무작위로 선택할 다른 실제 거래일이 필요합니다.' : '등록된 실제 시세의 마지막 거래일입니다.'}</p>` : `<p>현재와 이어서 재생할 거래일을 포함한 같은 종목의 시세 파일을 불러오세요.</p>${renderReplayInput()}<small id="game-choice-status" role="status"></small>` : ''}
     ${hasReplay && s.done ? btn('continue', '무제한으로 이어하기') : ''}
     <h3>성적표</h3>
     <div class="grid">
@@ -1230,8 +1239,8 @@ function render() {
   });
   bindSaveControls();
   if ($('replay-file')) bindReplayInput(() => s.market, () => {
-    if (upcoming(s)) render();
-    else $('game-choice-status').textContent = '현재 거래일과 월물, 다음 거래일이 함께 있는 파일을 선택하세요.';
+    if (upcoming(s).length) render();
+    else $('game-choice-status').textContent = '현재 거래일과 월물, 이어서 재생할 거래일이 함께 있는 파일을 선택하세요.';
   });
   bindLossReview();
   bindPlanEntry();
