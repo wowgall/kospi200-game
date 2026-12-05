@@ -263,13 +263,17 @@ function usedAllocation() {
   return s.pos ? s.allocation ?? 1 : 0;
 }
 
-function orderSize(share) {
+function contractOrderCount(share) {
   const market = marketOf(s);
+  const existing = contractsHeld(market);
+  const remaining = affordableContracts(s, eq() - existing * marginTerms(s).initial, price());
+  const desired = Math.floor(affordableContracts(s, eq(), price()) * share);
+  return Math.min(remaining, desired);
+}
+
+function orderSize(share) {
   if (contractOrders(s)) {
-    const existing = contractsHeld(market);
-    const remaining = affordableContracts(s, eq() - existing * marginTerms(s).initial, price());
-    const desired = Math.floor(affordableContracts(s, eq(), price()) * share);
-    return Math.min(remaining, desired) * contractValue(market, price());
+    return contractOrderCount(share) * contractValue(marketOf(s), price());
   }
   const limit = eq() * 5;
   const exposure = s.pos ? s.size * price() / s.entry : 0;
@@ -1125,6 +1129,7 @@ function render() {
   if (s.done) status = s.mode === 'challenge' ? '3일 챌린지 완료' : '종료';
   const position = s.pos === 1 ? 'LONG 매수' : s.pos === -1 ? 'SHORT 매도' : '없음';
   const closeLabel = s.pos === 1 ? '매도 전량 청산' : s.pos === -1 ? '매수 전량 청산' : '전량 청산';
+  const contractCapacity = byContract && !advanceDisabled && !s.ruined ? contractOrderCount(1) : 0;
   const [lastDay, lastTime, lastAction, lastPnl] = s.logs[0] ?? [];
   const showForcedClose = !s.pos && (lastAction === '증거금 소진' || lastAction === '장 마감 강제청산');
   const lastLoss = showForcedClose ? lossReviews.find(loss => loss.id === `${s.reviewId}-${s.trades}`) : null;
@@ -1155,18 +1160,18 @@ function render() {
     <small class="chart-session">${priorLabel} ${priorStart}–${priorEnd} · ${s.prior.length}봉 · 전날 종가 ${previousClose.toFixed(2)} · 오늘 시초가 ${s.open.toFixed(2)} ${changedContract ? '(월물 변경)' : `(${pct(openingGap)})`}</small>
     <canvas id="chart" role="img" aria-label="전날과 오늘의 5분봉 시세, 이동평균선 및 제공되는 거래량"></canvas>
     <p>포지션: ${position}${s.pos ? ` · 진입가 ${s.entry.toFixed(2)} · ${byContract ? `${contracts}계약` : won(s.size)}` : ''}</p>
-    ${byContract ? `<p><small>계약당 명목가치 ${won(notional)} · ${kiwoom ? '키움 위탁증거금' : '모의 진입증거금'} ${marginText(initial)} · 유지증거금 ${marginText(maintenance)}${contracts ? ` · 유지증거금 대비 자산 ${won(eq() - contracts * maintenance)}` : ` · 주문 가능 ${affordableContracts(s, eq(), price())}계약`}${contracts && eq() > 0 ? ` · 계좌 실효 배율 ${(contracts * notional / eq()).toFixed(1)}배` : ''}</small></p>` : ''}
+    ${byContract ? `<p><small>계약당 명목가치 ${won(notional)} · ${kiwoom ? '키움 위탁증거금' : '모의 진입증거금'} ${marginText(initial)} · 유지증거금 ${marginText(maintenance)}${contracts ? ` · 유지증거금 대비 자산 ${won(eq() - contracts * maintenance)}` : ''}${!advanceDisabled ? ` · ${s.pos ? '추가 ' : ''}주문 가능 ${contractCapacity}계약` : ''}${contracts && eq() > 0 ? ` · 계좌 실효 배율 ${(contracts * notional / eq()).toFixed(1)}배` : ''}</small></p>` : ''}
     ${showForcedClose ? `<aside class="tile market-alert" data-alert role="status"><strong>${lastAction === '증거금 소진' ? marginCloseText : '장 마감으로 전량 강제청산'}</strong><small>${lastDay}일차 ${lastTime}${lastLoss?.entry != null ? ` · 진입가 ${lastLoss.entry.toFixed(2)} · 청산가 ${lastLoss.exit.toFixed(2)}` : ''} · ${lastLoss ? '순손익 ' + won(lastLoss.net) : '청산 손익 ' + won(lastPnl)}</small></aside>` : ''}
     <p id="latest-rule" class="next-rule" hidden></p>
     ${!advanceDisabled && !s.ruined ? renderPlanEntry() : ''}
     <section>
-      ${btn('buy', s.pos === -1 ? '▲ 매수 전환' : '▲ 매수', !canTrade(1, 1))}
-      ${btn('sell', s.pos === 1 ? '▼ 매도 전환' : '▼ 매도', !canTrade(-1, 1))}
+      ${btn('buy', s.pos === -1 ? '▲ 매수 전환' : s.pos === 1 ? '▲ 추가 매수' : '▲ 매수', !canTrade(1, 1))}
+      ${btn('sell', s.pos === 1 ? '▼ 매도 전환' : s.pos === -1 ? '▼ 추가 매도' : '▼ 매도', !canTrade(-1, 1))}
       ${btn('close', closeLabel, !hasReplay || !s.pos)}
     </section>
     <section class="half-orders" aria-label="1/2 주문">
-      ${btn('buy-half', s.pos === -1 ? '▲ 1/2 매수 청산' : '▲ 1/2 매수', !canTrade(1, .5))}
-      ${btn('sell-half', s.pos === 1 ? '▼ 1/2 매도 청산' : '▼ 1/2 매도', !canTrade(-1, .5))}
+      ${btn('buy-half', s.pos === -1 ? '▲ 1/2 매수 청산' : s.pos === 1 ? '▲ 1/2 추가 매수' : '▲ 1/2 매수', !canTrade(1, .5))}
+      ${btn('sell-half', s.pos === 1 ? '▼ 1/2 매도 청산' : s.pos === -1 ? '▼ 1/2 추가 매도' : '▼ 1/2 매도', !canTrade(-1, .5))}
     </section>
     <small>${byContract ? '1/2 주문은 계약 수를 절반으로 나눠 소수점 아래를 버립니다. 1계약은 전량 청산으로 닫습니다.' : '1/2 주문은 최대 주문 금액의 절반까지 진입합니다. 반대 방향이면 보유 수량의 절반을 청산합니다.'}</small>
     <section>
