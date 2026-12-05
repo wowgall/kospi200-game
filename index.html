@@ -71,7 +71,7 @@ const KIWOOM = 'kiwoom-2026';
 const kospiReferenceClose = {'2026-08-25': 1054.01, '2026-08-26': 1060.68, '2026-08-27': 1071.16};
 const kiwoomForeign = {
   mgc: {from: '2026-01-22', through: '2026-12-31', initial: 3948, maintenance: 3589},
-  mnq: {from: '2026-09-02', through: '2026-09-04', initial: 4348, maintenance: 3953},
+  mnq: {from: '2026-01-22', through: '2026-12-31', initial: 4348, maintenance: 3953},
 };
 function hasKiwoomTerms(market, date) {
   if (market === 'kospi') return Object.hasOwn(kospiReferenceClose, date);
@@ -846,7 +846,7 @@ function privateReplays(pack) {
     if (!item || typeof item.name !== 'string' || !item.name.trim() || item.name.length > 150) {
       throw new Error(`${product.label}의 시세 파일을 확인하세요.`);
     }
-    const csv = Array.isArray(item.sessions) ? expandReplaySessions(item.sessions) : item.csv;
+    const csv = Array.isArray(item.sessions) ? expandReplaySessions(item.sessions, market) : item.csv;
     if (typeof csv !== 'string' || csv.length > 5000000) throw new Error(`${product.label}의 시세 파일을 확인하세요.`);
     const feed = parseReplay(csv, market, false);
     if (feed.length < 4 || feed.some(day => !day.date.startsWith('2026-') || !day.bars.some(bar => bar.v > 0))) {
@@ -856,15 +856,34 @@ function privateReplays(pack) {
   });
 }
 
-function expandReplaySessions(sessions) {
+function unpackReplayBars(session, market) {
+  const scale = {mgc: 10, mnq: 4}[market];
+  const bytesPerBar = 14;
+  if (!scale || typeof session.bars !== 'string' || session.bars.length > Math.ceil(MAX_SESSION_BARS * bytesPerBar / 3) * 4 ||
+      !Number.isSafeInteger(session.start) || session.start % 300000 ||
+      !Number.isSafeInteger(session.base) || session.base <= 0) throw new Error('압축 시세의 형식을 확인하세요.');
+  const bytes = Uint8Array.from(atob(session.bars), character => character.charCodeAt(0));
+  if (!bytes.length || bytes.length % bytesPerBar) throw new Error('압축 시세의 봉 길이를 확인하세요.');
+  const view = new DataView(bytes.buffer);
+  const bars = [];
+  for (let offset = 0; offset < bytes.length; offset += bytesPerBar) {
+    const at = session.start + view.getUint16(offset, true) * 300000;
+    const prices = [2, 4, 6, 8].map(index => (session.base + view.getUint16(offset + index, true)) / scale);
+    bars.push([at, ...prices, view.getUint32(offset + 10, true)]);
+  }
+  return bars;
+}
+
+function expandReplaySessions(sessions, market) {
   const lines = ['trading_date,contract,timestamp,open,high,low,close,volume'];
   if (sessions.length > 366) throw new Error('1년 이내의 거래일을 선택하세요.');
   for (const session of sessions) {
-    if (!session || !replayDate.test(session.date) || typeof session.contract !== 'string' ||
-        !Array.isArray(session.bars) || !session.bars.length || session.bars.length > MAX_SESSION_BARS) {
+    if (!session || !replayDate.test(session.date) || typeof session.contract !== 'string') {
       throw new Error('시세 파일의 거래일 또는 월물을 확인하세요.');
     }
-    for (const bar of session.bars) {
+    const bars = Array.isArray(session.bars) ? session.bars : unpackReplayBars(session, market);
+    if (!bars.length || bars.length > MAX_SESSION_BARS) throw new Error('시세 파일의 5분봉 개수를 확인하세요.');
+    for (const bar of bars) {
       if (!Array.isArray(bar) || bar.length !== 6 || !bar.every(Number.isFinite) ||
           !Number.isSafeInteger(bar[0]) || bar[0] % 300000 || Math.abs(bar[0]) > 8640000000000000) {
         throw new Error('시세 파일의 5분봉을 확인하세요.');
@@ -1154,7 +1173,9 @@ function render() {
   const {initial, maintenance} = byContract ? marginTerms(s) : {};
   const marginText = amount => kiwoom && forex ? `$${(amount / USD_KRW).toLocaleString('en-US')} (${won(amount)})` : won(amount);
   const forexText = `환율 1달러 ${USD_KRW.toLocaleString('ko-KR')}원 고정`;
-  const referenceMargin = kiwoom && s.market === 'mgc' && (s.replay.date < '2026-03-24' || s.replay.date > '2026-03-26');
+  let referenceMargin = '';
+  if (kiwoom && s.market === 'mgc' && (s.replay.date < '2026-03-24' || s.replay.date > '2026-03-26')) referenceMargin = '2026년 3월 24일';
+  if (kiwoom && s.market === 'mnq' && (s.replay.date < '2026-09-02' || s.replay.date > '2026-09-04')) referenceMargin = '2026년 9월 1일';
   const termsText = kiwoom
     ? forex ? `키움증권 표준 편도 수수료 계약당 $2 · 증권사 반대매매 $4 · ${forexText} · 5분봉 종가에서 위험도 80% 기준 확인`
       : '키움증권 표준 편도 수수료 0.003% · 증권사 반대매매 0.03% · 증거금은 전일 코스피200 현물 종가 기준'
@@ -1212,7 +1233,7 @@ function render() {
     <canvas id="chart" role="img" aria-label="전날과 오늘의 5분봉 시세, 이동평균선 및 제공되는 거래량"></canvas>
     <p>포지션: ${position}${s.pos ? ` · 진입가 ${s.entry.toFixed(2)} · ${byContract ? `${contracts}계약` : won(s.size)}` : ''}</p>
     ${byContract ? `<p><small>계약당 명목가치 ${won(notional)} · ${kiwoom ? '키움 위탁증거금' : '모의 진입증거금'} ${marginText(initial)} · 유지증거금 ${marginText(maintenance)}${contracts ? ` · 유지증거금 대비 자산 ${won(eq() - contracts * maintenance)}` : ''}${!advanceDisabled ? ` · ${s.pos ? '추가 ' : ''}주문 가능 ${contractCapacity}계약` : ''}${contracts && eq() > 0 ? ` · 계좌 실효 배율 ${(contracts * notional / eq()).toFixed(1)}배` : ''}</small></p>` : ''}
-    ${referenceMargin ? '<p><small>증거금은 키움증권 2026년 3월 24일 공지 금액을 고정 적용합니다.</small></p>' : ''}
+    ${referenceMargin ? `<p><small>증거금은 키움증권 ${referenceMargin} 공지 금액을 고정 적용합니다.</small></p>` : ''}
     ${showForcedClose ? `<aside class="tile market-alert" data-alert role="status"><strong>${lastAction === '증거금 소진' ? marginCloseText : '장 마감으로 전량 강제청산'}</strong><small>${lastDay}일차 ${lastTime}${lastLoss?.entry != null ? ` · 진입가 ${lastLoss.entry.toFixed(2)} · 청산가 ${lastLoss.exit.toFixed(2)}` : ''} · ${lastLoss ? '순손익 ' + won(lastLoss.net) : '청산 손익 ' + won(lastPnl)}</small></aside>` : ''}
     <p id="latest-rule" class="next-rule" hidden></p>
     ${!advanceDisabled && !s.ruined ? renderPlanEntry() : ''}
