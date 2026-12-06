@@ -60,6 +60,7 @@
   <button id="cloud-disconnect" type="button" hidden>로그아웃</button>
   <button id="cloud-recover" type="button" hidden>이 기기 기록 백업 후 계정 저장 열기</button>
   <small id="cloud-status" role="status">이 브라우저에 자동 저장 중</small>
+  <small id="cloud-account" hidden></small>
 </div><div id="app"></div><script>
 const I=1e8,N=81,F=.00003,K='kospi-game-v1',CHALLENGE_DAYS=3;let s=null,archive=[];const $=id=>document.getElementById(id),won=v=>Math.round(v).toLocaleString('ko-KR')+'원',pct=v=>(v>=0?'+':'')+v.toFixed(2)+'%';
 let lossReviews = [], savedGames = [], visibleLoss = null;
@@ -285,11 +286,11 @@ function fresh(mode, duration, market = 'kospi') {
   switchGame(game);
   return true;
 }
-function save(game = s, scores = archive, reviews = lossReviews, saved = savedGames) {
+function save(game = s, scores = archive, reviews = lossReviews, saved = savedGames, immediate = false) {
   try {
     const payload = JSON.stringify({s: game, archive: scores, lossReviews: reviews, savedGames: saved,
       ...(replayOwner && privateReplayPack ? {privateReplayPack} : {})});
-    if (writeAccountSave) return writeAccountSave(payload);
+    if (writeAccountSave) return writeAccountSave(payload, immediate);
     localStorage.setItem(K, payload);
     return true;
   } catch {
@@ -368,7 +369,7 @@ function trade(direction, share = 1) {
   const action = direction === 1 ? '매수' : '매도';
   if (s.pos === -direction && share === .5) {
     close('1/2 ' + action + ' 청산', share);
-    render();
+    render(true);
     return;
   }
   const plan = takeEntryPlan();
@@ -393,7 +394,7 @@ function trade(direction, share = 1) {
     log(order, -fee);
     risk();
   }
-  render();
+  render(true);
 }
 function advance(n) {
   const end = sessionSize(s);
@@ -1203,12 +1204,12 @@ function renderStart() {
   paintLatestRule();
 }
 
-function render() {
+function render(saveOrder = false) {
   if (!s || (privateReplayOwnerHash && s.replay && !replayOwner)) {
     renderStart();
     return;
   }
-  const saved = save();
+  const saved = save(s, archive, lossReviews, savedGames, saveOrder === true);
   const market = marketOf(s);
   const byContract = contractOrders(s);
   const kiwoom = usesKiwoom(s);
@@ -1346,7 +1347,7 @@ function render() {
   on('sell', () => trade(-1));
   on('buy-half', () => trade(1, .5));
   on('sell-half', () => trade(-1, .5));
-  on('close', () => { close('수동 청산'); render(); });
+  on('close', () => { close('수동 청산'); render(true); });
   on('five', () => advance(1));
   on('thirty', () => advance(6));
   on('end', () => advance(sessionSize(s)));
@@ -1563,6 +1564,16 @@ export const firebaseConfig = {
 const sessionKey = 'kospi-sync-account-v1';
 const cachePrefix = 'kospi-sync-save-v1/';
 const saveDelay = 350;
+const maxRetryDelay = 30000;
+
+function operationId() {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 
 export function connectGameSync(game, backend, view, storage = localStorage) {
   let active = null;
@@ -1573,9 +1584,13 @@ export function connectGameSync(game, backend, view, storage = localStorage) {
   }
 
   function remember(session, cache) {
+    if (game.keepInBrowser?.(cache.payload) === false) {
+      try { storage.removeItem(session.key); }
+      catch { /* Private replay data is only held in memory and in the account. */ }
+      return true;
+    }
     try {
-      if (game.keepInBrowser?.(cache.payload) === false) storage.removeItem(session.key);
-      else storage.setItem(session.key, JSON.stringify(cache));
+      storage.setItem(session.key, JSON.stringify(cache));
       return true;
     } catch {
       return false;
@@ -1605,23 +1620,24 @@ export function connectGameSync(game, backend, view, storage = localStorage) {
     }
     if (conflict) message = '두 기기에서 진행이 달라졌습니다. 이 기기와 계정에 각각 저장했습니다.';
     if (error) message = error;
-    view.show({ message, signedIn: true, conflict });
+    view.show({ message, signedIn: true, conflict, email: session.email, replayOwner: session.replayOwner });
   }
 
-  function schedule(session) {
+  function schedule(session, delay = saveDelay) {
     clearTimeout(session.timer);
     if (session !== active || !session.online || session.inFlight || session.conflict ||
         session.remote === undefined || !session.cache?.operation) return;
-    session.timer = setTimeout(() => void upload(session), saveDelay);
+    if (delay === 0) void upload(session);
+    else session.timer = setTimeout(() => void upload(session), delay);
   }
 
-  function pending(session, payload) {
+  function pending(session, payload, immediate = false) {
     if (session.cache?.payload === payload) return true;
-    const next = { revision: session.cache?.revision ?? 0, payload, operation: crypto.randomUUID() };
+    const next = { revision: session.cache?.revision ?? 0, payload, operation: operationId() };
     if (!remember(session, next)) return false;
     session.cache = next;
     print(session);
-    schedule(session);
+    schedule(session, immediate ? 0 : saveDelay);
     return true;
   }
 
@@ -1683,6 +1699,7 @@ export function connectGameSync(game, backend, view, storage = localStorage) {
       }
       if ((record?.revision ?? 0) >= (session.remote?.revision ?? 0)) session.remote = record;
       session.inFlight = false;
+      session.retryDelay = 0;
       reconcile(session);
     } catch {
       session.inFlight = false;
@@ -1691,6 +1708,8 @@ export function connectGameSync(game, backend, view, storage = localStorage) {
         ? '계정에 저장하지 못했습니다. 게임 창을 열어 두면 다시 시도합니다.'
         : '계정에 저장하지 못했습니다. 이 브라우저에 보관했고, 연결이 돌아오면 다시 시도합니다.';
       print(session);
+      session.retryDelay = Math.min(maxRetryDelay, (session.retryDelay || 1500) * 2);
+      schedule(session, session.retryDelay);
     }
   }
 
@@ -1722,10 +1741,11 @@ export function connectGameSync(game, backend, view, storage = localStorage) {
           (existing.operation === null || typeof existing.operation === 'string') && game.validate(existing.payload)) cache = existing;
     } catch { /* A missing browser cache can be restored from the account. */ }
 
-    const session = { uid: user.uid, key, cache, remote: undefined, online: false, started: Boolean(cache) };
+    const session = { uid: user.uid, email: user.email, replayOwner: user.replayOwner,
+      key, cache, remote: undefined, online: false, started: Boolean(cache) };
     active = session;
     game.lock(!cache);
-    game.watch(payload => pending(session, payload));
+    game.watch((payload, immediate) => pending(session, payload, immediate));
     if (cache && game.capture() !== cache.payload) game.replace(cache.payload);
     print(session);
     session.unsubscribe = backend.observe(user.uid, record => {
@@ -1815,7 +1835,7 @@ async function install() {
           const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
           replayOwner = hash === game.privateReplayOwnerHash;
         }
-        if (auth.currentUser === user) callback(user ? {uid: user.uid, replayOwner} : null);
+        if (auth.currentUser === user) callback(user ? {uid: user.uid, email, replayOwner} : null);
       }),
       signIn: () => authSdk.signInWithPopup(auth, provider),
       signOut: () => authSdk.signOut(auth),
@@ -1829,8 +1849,11 @@ async function install() {
         return { committed: result.committed, record: result.snapshot.val() };
       },
     }, {
-      show({ message, signedIn = false, conflict = false }) {
+      show({ message, signedIn = false, conflict = false, email, replayOwner }) {
         status.textContent = message;
+        const account = document.getElementById('cloud-account');
+        account.textContent = email ? `${email}${game.privateReplayOwnerHash && !replayOwner ? ' · 이 계정에 개인용 시세 접근 권한이 없습니다.' : ''}` : '';
+        account.hidden = !email;
         connect.hidden = signedIn;
         disconnect.hidden = !signedIn;
         recover.hidden = !conflict;
