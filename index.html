@@ -162,7 +162,11 @@ const replayFeeds = new Map();
 const replaySources = new Map();
 const bundledReplays = {};
 const privateReplayOwnerHash = '9f14a39d7047c40ce97e56a5b38b2bd93eb50f00a3b907fb1baf8d29c2146477';
+const privateGoldAccountHash = '5fd4603b1e1f3afb299e0995f9b6598f070897f4234b489ff6cff9253cb97b9b';
 let replayOwner = false;
+let goldAccount = false;
+const canReplayMarket = market => !privateReplayOwnerHash || replayOwner || (goldAccount && market === 'mgc');
+const canOpenGame = game => !game.replay || canReplayMarket(game.market);
 let privateReplayPack = null;
 const MAX_SESSION_BARS = 288;
 const replayDate = /^\d{4}-\d{2}-\d{2}$/;
@@ -262,7 +266,7 @@ function replaySession(feed, index) {
 }
 
 function fresh(mode, duration, market = 'kospi') {
-  if (privateReplayOwnerHash && (!replayOwner || !privateReplayPack)) return false;
+  if (!canReplayMarket(market) || (privateReplayOwnerHash && !privateReplayPack)) return false;
   const feed = replayFeeds.get(market);
   if (!feed) return false;
   const runs = [];
@@ -289,7 +293,7 @@ function fresh(mode, duration, market = 'kospi') {
 function save(game = s, scores = archive, reviews = lossReviews, saved = savedGames, immediate = false) {
   try {
     const payload = JSON.stringify({s: game, archive: scores, lossReviews: reviews, savedGames: saved,
-      ...(replayOwner && privateReplayPack ? {privateReplayPack} : {})});
+      ...(privateReplayPack ? {privateReplayPack} : {})});
     if (writeAccountSave) return writeAccountSave(payload, immediate);
     localStorage.setItem(K, payload);
     return true;
@@ -862,7 +866,7 @@ function renderSavedGames() {
 }
 
 function gameState() {
-  return {s, archive, lossReviews, savedGames, ...(replayOwner && privateReplayPack ? {privateReplayPack} : {})};
+  return {s, archive, lossReviews, savedGames, ...(privateReplayPack ? {privateReplayPack} : {})};
 }
 
 function downloadSaveFile(state = gameState()) {
@@ -886,7 +890,13 @@ function isValidSaveState(incoming) {
 
 function privateReplays(pack) {
   if (!pack || pack.year !== 2026) throw new Error('2026년 개인용 시세 파일을 선택하세요.');
-  return Object.entries(markets).map(([market, product]) => {
+  const keys = Object.keys(pack.markets ?? {});
+  if (!(keys.length === 1 && keys[0] === 'mgc') &&
+      !(keys.length === Object.keys(markets).length && keys.every(key => Object.hasOwn(markets, key)))) {
+    throw new Error('마이크로 골드 또는 세 종목의 시세 파일이 필요합니다.');
+  }
+  return keys.map(market => {
+    const product = markets[market];
     const item = pack.markets?.[market];
     if (!item || typeof item.name !== 'string' || !item.name.trim() || item.name.length > 150) {
       throw new Error(`${product.label}의 시세 파일을 확인하세요.`);
@@ -894,8 +904,9 @@ function privateReplays(pack) {
     const csv = Array.isArray(item.sessions) ? expandReplaySessions(item.sessions, market) : item.csv;
     if (typeof csv !== 'string' || csv.length > 5000000) throw new Error(`${product.label}의 시세 파일을 확인하세요.`);
     const feed = parseReplay(csv, market, false);
-    if (feed.length < 4 || feed.some(day => !day.date.startsWith('2026-') || !day.bars.some(bar => bar.v > 0))) {
-      throw new Error(`${product.label}의 전날과 챌린지 3거래일 시세·거래량이 필요합니다.`);
+    const minimum = keys.length === 1 ? 2 : 4;
+    if (feed.length < minimum || feed.some(day => !day.date.startsWith('2026-') || !day.bars.some(bar => bar.v > 0))) {
+      throw new Error(`${product.label}의 실제 시세와 거래량이 ${minimum}거래일 이상 필요합니다.`);
     }
     return {market, feed, name: item.name};
   });
@@ -956,12 +967,15 @@ function bindPrivateReplayFile() {
   if (!input) return;
   input.onchange = async () => {
     const file = input.files[0];
-    if (!file || !replayOwner || !writeAccountSave) return;
+    if (!file || (!replayOwner && !goldAccount) || !writeAccountSave) return;
     try {
-      if (file.size > 3800000) throw new Error('3.8MB 이하의 개인용 시세 파일을 선택하세요.');
-      const pack = JSON.parse(await file.text());
-      if (!replayOwner || $('private-replay-file') !== input) return;
+      const maxSize = goldAccount ? 10000000 : 3800000;
+      if (file.size > maxSize) throw new Error(`${maxSize / 1000000}MB 이하의 개인용 시세 파일을 선택하세요.`);
+      const text = await file.text();
+      if ($('private-replay-file') !== input || (!replayOwner && !goldAccount)) return;
+      const pack = goldAccount ? packGoldReplay(text) : JSON.parse(text);
       const checked = privateReplays(pack);
+      if (replayOwner && checked.length !== Object.keys(markets).length) throw new Error('세 종목이 포함된 기존 형식의 시세 파일을 선택하세요.');
       const previous = privateReplayPack;
       applyPrivateReplays(pack, checked);
       if (!save()) {
@@ -973,6 +987,32 @@ function bindPrivateReplayFile() {
       if ($('private-replay-file') === input) $('game-choice-status').textContent = error.message;
     }
   };
+}
+
+function packGoldReplay(csv) {
+  const feed = parseReplay(csv, 'mgc', false);
+  if (feed.length > 366) throw new Error('1년 이내의 거래일을 선택하세요.');
+  const sessions = feed.map(({date, contract, bars}) => {
+    const start = bars[0].at;
+    const base = Math.min(...bars.map(bar => Math.round(bar.l * 10)));
+    const records = new Uint8Array(bars.length * 14);
+    const view = new DataView(records.buffer);
+    for (const [index, bar] of bars.entries()) {
+      const offset = index * 14;
+      const slot = (bar.at - start) / 300000;
+      const prices = [bar.o, bar.h, bar.l, bar.c].map(price => {
+        const tick = Math.round(price * 10);
+        if (tick / 10 !== price || tick - base > 65535) throw new Error('마이크로 골드 호가 단위는 0.1달러입니다.');
+        return tick - base;
+      });
+      if (slot > 65535 || bar.v > 4294967295) throw new Error('봉 시각이나 거래량을 확인하세요.');
+      view.setUint16(offset, slot, true);
+      prices.forEach((price, i) => view.setUint16(offset + 2 + i * 2, price, true));
+      view.setUint32(offset + 10, bar.v, true);
+    }
+    return {date, contract, start, base, bars: btoa(String.fromCharCode(...records))};
+  });
+  return {year: 2026, markets: {mgc: {name: '이 계정에 등록한 마이크로 골드 5분봉과 거래량', sessions}}};
 }
 
 async function loadSaveFile(file) {
@@ -1126,16 +1166,21 @@ function bindVixInput() {
 }
 
 function renderStart() {
-  const mayPlay = !privateReplayOwnerHash || replayOwner;
+  const products = Object.entries(markets).filter(([key]) => canReplayMarket(key));
   $('app').innerHTML = `
     ${renderSavedGames()}
     <p id="latest-rule" class="next-rule" hidden></p>
-    ${mayPlay ? `<form id="start-form" class="tile start-panel">
+    ${products.length ? `<form id="start-form" class="tile start-panel">
       <label for="market-select">거래 종목</label>
       <select id="market-select" class="market-select">
-        ${Object.entries(markets).map(([key, market]) => `<option value="${key}"${s?.market === key ? ' selected' : ''}>${market.label}</option>`).join('')}
+        ${products.map(([key, market]) => `<option value="${key}"${s?.market === key ? ' selected' : ''}>${market.label}</option>`).join('')}
       </select>
-      ${privateReplayOwnerHash ? '<label for="private-replay-file">개인용 시세 파일</label><input class="market-file" id="private-replay-file" type="file" accept=".json,application/json">' : renderReplayInput()}
+      ${goldAccount ? `<label for="private-replay-file">내 마이크로 골드 시세 CSV</label>
+        <input class="market-file" id="private-replay-file" type="file" accept=".csv,text/csv">
+        <details><summary>CSV 형식</summary><small>본인이 이용할 수 있는 2026년 마이크로 골드 실제 시세와 거래량을 등록하세요. 전날 차트를 포함해 무제한 모드는 2거래일, 3일 챌린지는 4거래일 이상 필요합니다.</small>
+        <p><code>trading_date,contract,timestamp,open,high,low,close,volume</code></p>
+        <small>월물은 MGCZ6처럼 쓰고, 봉 시작 시각에는 시간대를 붙이세요. 1분봉은 5분봉으로 합산합니다.</small></details>`
+        : privateReplayOwnerHash ? '<label for="private-replay-file">개인용 시세 파일</label><input class="market-file" id="private-replay-file" type="file" accept=".json,application/json">' : renderReplayInput()}
       <fieldset>
         <legend>거래일 설정</legend>
         <label class="mode-option"><input type="radio" name="mode" value="challenge" checked> 3일 챌린지</label>
@@ -1167,11 +1212,13 @@ function renderStart() {
     $('game-choice-status').textContent = available.length
       ? `${available[0].date} ~ ${available.at(-1).date} · ${available.length}거래일${market === 'kospi' ? ' · 주간장 · 키움 8월 증거금률 적용' : ' · 키움증권 기준 적용'}`
       : feed ? '키움증권 기준으로 재생할 거래일이 없습니다.'
+      : goldAccount ? '이 계정에 마이크로 골드 시세 CSV를 등록하면 주문할 수 있습니다.'
       : privateReplayOwnerHash ? '계정에 등록된 시세 파일이 없습니다.' : '이 종목의 거래소 분봉 CSV가 필요합니다.';
     $('start-game').disabled = !available.length;
     $('replay-source').innerHTML = renderReplaySource(market);
   };
   if (form) {
+    if (goldAccount) form.elements.mode.value = 'unlimited';
     $('market-select').onchange = showRange;
     if (privateReplayOwnerHash) bindPrivateReplayFile();
     else bindReplayInput(selectedMarket, showRange);
@@ -1205,7 +1252,7 @@ function renderStart() {
 }
 
 function render(saveOrder = false) {
-  if (!s || (privateReplayOwnerHash && s.replay && !replayOwner)) {
+  if (!s || !canOpenGame(s)) {
     renderStart();
     return;
   }
@@ -1486,7 +1533,7 @@ function draw() {
 function restoreGame() {
   let stored;
   try {
-    stored = JSON.parse(localStorage.getItem(K));
+    stored = goldAccount ? null : JSON.parse(localStorage.getItem(K));
   } catch {
     return;
   }
@@ -1494,17 +1541,20 @@ function restoreGame() {
 }
 
 function applyGameState(stored) {
-  if (privateReplayOwnerHash && replayOwner) {
+  if (privateReplayOwnerHash && (replayOwner || goldAccount)) {
     const pack = stored?.privateReplayPack ?? null;
+    if (pack && goldAccount && (Object.keys(pack.markets ?? {}).length !== 1 || !pack.markets.mgc)) {
+      throw new Error('Invalid Micro Gold-only replay data');
+    }
     if (JSON.stringify(pack) !== JSON.stringify(privateReplayPack)) applyPrivateReplays(pack);
   }
   archive = Array.isArray(stored?.archive) ? stored.archive : [];
   lossReviews = Array.isArray(stored?.lossReviews) ? stored.lossReviews.filter(isStoredLoss) : [];
-  savedGames = Array.isArray(stored?.savedGames) ? stored.savedGames.filter(game => isSavedGame(game) && (!privateReplayOwnerHash || replayOwner || !game.replay)) : [];
+  savedGames = Array.isArray(stored?.savedGames) ? stored.savedGames.filter(game => isSavedGame(game) && canOpenGame(game)) : [];
   visibleLoss = null;
   for (const item of savedGames) restoreLossHistory(item, lossReviews);
   s = stored?.s || null;
-  if (privateReplayOwnerHash && !replayOwner && s?.replay) s = null;
+  if (s && !canOpenGame(s)) s = null;
   if (s && !s.mode) {
     // The original version always started a three-day game on the first visit.
     if (s.day === 1 && s.k === 0 && s.logs.length === 0 && !s.done) {
@@ -1519,9 +1569,11 @@ function applyGameState(stored) {
 
 window.kospiSyncGame = {
   privateReplayOwnerHash,
+  privateGoldAccountHash,
   setAccount(user) {
     if (!privateReplayOwnerHash) return;
     replayOwner = user?.replayOwner === true;
+    goldAccount = user?.goldAccount === true;
     applyPrivateReplays(null);
   },
   keepInBrowser(payload) {
@@ -1620,7 +1672,7 @@ export function connectGameSync(game, backend, view, storage = localStorage) {
     }
     if (conflict) message = '두 기기에서 진행이 달라졌습니다. 이 기기와 계정에 각각 저장했습니다.';
     if (error) message = error;
-    view.show({ message, signedIn: true, conflict, email: session.email, replayOwner: session.replayOwner });
+    view.show({ message, signedIn: true, conflict, email: session.email, canLoadReplay: session.canLoadReplay });
   }
 
   function schedule(session, delay = saveDelay) {
@@ -1741,7 +1793,7 @@ export function connectGameSync(game, backend, view, storage = localStorage) {
           (existing.operation === null || typeof existing.operation === 'string') && game.validate(existing.payload)) cache = existing;
     } catch { /* A missing browser cache can be restored from the account. */ }
 
-    const session = { uid: user.uid, email: user.email, replayOwner: user.replayOwner,
+    const session = { uid: user.uid, email: user.email, canLoadReplay: user.replayOwner || user.goldAccount,
       key, cache, remote: undefined, online: false, started: Boolean(cache) };
     active = session;
     game.lock(!cache);
@@ -1830,12 +1882,14 @@ async function install() {
       authState: callback => authSdk.onAuthStateChanged(auth, async user => {
         const email = user?.emailVerified && user.email?.trim().toLowerCase();
         let replayOwner = false;
+        let goldAccount = false;
         if (email && game.privateReplayOwnerHash) {
           const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(email));
           const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
           replayOwner = hash === game.privateReplayOwnerHash;
+          goldAccount = hash === game.privateGoldAccountHash;
         }
-        if (auth.currentUser === user) callback(user ? {uid: user.uid, email, replayOwner} : null);
+        if (auth.currentUser === user) callback(user ? {uid: user.uid, email, replayOwner, goldAccount} : null);
       }),
       signIn: () => authSdk.signInWithPopup(auth, provider),
       signOut: () => authSdk.signOut(auth),
@@ -1849,10 +1903,10 @@ async function install() {
         return { committed: result.committed, record: result.snapshot.val() };
       },
     }, {
-      show({ message, signedIn = false, conflict = false, email, replayOwner }) {
+      show({ message, signedIn = false, conflict = false, email, canLoadReplay }) {
         status.textContent = message;
         const account = document.getElementById('cloud-account');
-        account.textContent = email ? `${email}${game.privateReplayOwnerHash && !replayOwner ? ' · 이 계정에 개인용 시세 접근 권한이 없습니다.' : ''}` : '';
+        account.textContent = email ? `${email}${game.privateReplayOwnerHash && !canLoadReplay ? ' · 이 계정에 개인용 시세 접근 권한이 없습니다.' : ''}` : '';
         account.hidden = !email;
         connect.hidden = signedIn;
         disconnect.hidden = !signedIn;
