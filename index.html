@@ -13,6 +13,9 @@
 .save-controls small{display:block}
 .save-controls [role=status]:not(:empty){margin-top:4px;color:#eee}
 .half-orders{grid-template-columns:repeat(2,minmax(0,1fr))}
+.order-controls{grid-template-columns:repeat(3,minmax(0,1fr))}
+.order-controls button,.half-orders button{min-height:48px;touch-action:manipulation}
+.order-status{display:block;margin:6px 0;color:#d6e2f2}
 .loss-list{display:grid;gap:6px;max-height:290px;overflow:auto}
 .loss-list button{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 12px;text-align:left}
 .loss-value{color:#ffada9}
@@ -46,7 +49,11 @@
 .market-alert{margin:12px 0;border-left:3px solid #526078}
 .market-alert[data-alert]{border-color:#efb72d;color:#ffdd87}
 #chart{display:block}
-@media(max-width:560px){.plan-fields,.review-compare{grid-template-columns:1fr}}
+@media(max-width:560px){
+  .plan-fields,.review-compare{grid-template-columns:1fr}
+  .plan-panel textarea,.loss-detail textarea,.loss-detail select{font-size:16px}
+  .order-controls button,.half-orders button{font-size:14px}
+}
 </style><h2>선물 모의투자</h2>
 <div class="cloud-sync">
   <button id="cloud-connect" type="button" hidden>Google로 기기 연결</button>
@@ -1241,8 +1248,20 @@ function render() {
   const closeLabel = s.pos === 1 ? '매도 전량 청산' : s.pos === -1 ? '매수 전량 청산' : '전량 청산';
   const contractCapacity = byContract && !advanceDisabled && !s.ruined ? contractOrderCount(1) : 0;
   const [lastDay, lastTime, lastAction, lastPnl] = s.logs[0] ?? [];
-  const showForcedClose = !s.pos && (lastAction === '증거금 소진' || lastAction === '장 마감 강제청산');
+  const showForcedClose = lastDay === s.day && !s.pos && (lastAction === '증거금 소진' || lastAction === '장 마감 강제청산');
   const lastLoss = showForcedClose ? lossReviews.find(loss => loss.id === `${s.reviewId}-${s.trades}`) : null;
+  const orderNotice = !hasReplay ? '이전 가상 시세 기록입니다. 실제 시세 게임을 시작하면 주문할 수 있습니다.'
+    : s.done ? '게임이 종료됐습니다.'
+    : closed ? nextAvailable ? '장이 마감됐습니다. 다음 거래일을 시작하면 주문할 수 있습니다.' : '장이 마감됐습니다.'
+    : s.ruined ? '평가자산이 소진되어 주문할 수 없습니다.'
+    : byContract && contractCapacity === 0 ? s.pos ? '추가 주문 가능 수량이 0계약입니다. 보유 포지션은 청산할 수 있습니다.' : '위탁증거금이 부족해 주문할 수 없습니다.'
+    : '';
+  const lastEntry = s.positionActions?.at(-1);
+  const filled = !advanceDisabled && lastDay === s.day && lastEntry?.type === 'entry' && lastEntry.action === lastAction
+    ? `${lastTime} ${lastAction} 체결 · ${lastEntry.price.toFixed(2)}${byContract ? ` · ${Math.round(lastEntry.amount / contractValue(market, lastEntry.price))}계약` : ''}`
+    : '';
+  const halfNotice = byContract && !advanceDisabled && !s.ruined && contractCapacity === 1 && !s.pos
+    && !canTrade(1, .5) ? '주문 가능 수량이 1계약이라 1/2 주문은 사용할 수 없습니다.' : '';
   const results = s.results.map(r => `<tr><td>${r[0]}${r[4] && replayDate.test(r[4]) ? ` · ${r[4]}` : ''}</td><td>${pct(r[1])}</td><td>${pct(r[2])}</td><td>${won(r[3])}</td></tr>`).join('');
   const logs = s.logs.map(r => `<tr><td>${r[0]}일 ${r[1]}</td><td>${r[2]}</td><td>${won(r[3])}</td></tr>`).join('');
 
@@ -1275,7 +1294,7 @@ function render() {
     ${showForcedClose ? `<aside class="tile market-alert" data-alert role="status"><strong>${lastAction === '증거금 소진' ? marginCloseText : '장 마감으로 전량 강제청산'}</strong><small>${lastDay}일차 ${lastTime}${lastLoss?.entry != null ? ` · 진입가 ${lastLoss.entry.toFixed(2)} · 청산가 ${lastLoss.exit.toFixed(2)}` : ''} · ${lastLoss ? '순손익 ' + won(lastLoss.net) : '청산 손익 ' + won(lastPnl)}</small></aside>` : ''}
     <p id="latest-rule" class="next-rule" hidden></p>
     ${!advanceDisabled && !s.ruined ? renderPlanEntry() : ''}
-    <section>
+    <section class="order-controls" aria-label="모의 주문">
       ${btn('buy', s.pos === -1 ? '▲ 매수 전환' : s.pos === 1 ? '▲ 추가 매수' : '▲ 매수', !canTrade(1, 1))}
       ${btn('sell', s.pos === 1 ? '▼ 매도 전환' : s.pos === -1 ? '▼ 추가 매도' : '▼ 매도', !canTrade(-1, 1))}
       ${btn('close', closeLabel, !hasReplay || !s.pos)}
@@ -1284,6 +1303,8 @@ function render() {
       ${btn('buy-half', s.pos === -1 ? '▲ 1/2 매수 청산' : s.pos === 1 ? '▲ 1/2 추가 매수' : '▲ 1/2 매수', !canTrade(1, .5))}
       ${btn('sell-half', s.pos === 1 ? '▼ 1/2 매도 청산' : s.pos === -1 ? '▼ 1/2 추가 매도' : '▼ 1/2 매도', !canTrade(-1, .5))}
     </section>
+    ${filled ? `<small class="order-status" role="status">${filled}</small>` : ''}
+    ${orderNotice || halfNotice ? `<small class="order-status">${orderNotice || halfNotice}</small>` : ''}
     <small>${byContract ? '1/2 주문은 계약 수를 절반으로 나눠 소수점 아래를 버립니다. 1계약은 전량 청산으로 닫습니다.' : '1/2 주문은 최대 주문 금액의 절반까지 진입합니다. 반대 방향이면 보유 수량의 절반을 청산합니다.'}</small>
     <section>
       ${btn('five', '1봉 진행', advanceDisabled)}
